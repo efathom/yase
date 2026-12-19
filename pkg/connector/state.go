@@ -6,10 +6,20 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
 )
+
+var validJobIDRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$`)
+
+func validateJobID(jobID string) error {
+	if !validJobIDRe.MatchString(jobID) || strings.Contains(jobID, "..") {
+		return fmt.Errorf("invalid job ID %q", jobID)
+	}
+	return nil
+}
 
 // SyncJob represents a scheduled connector sync operation.
 type SyncJob struct {
@@ -63,6 +73,8 @@ func NewFileStateStore(dir string) (*FileStateStore, error) {
 
 // sensitiveConfigKeys are connector config keys that must never be persisted.
 var sensitiveConfigKeys = map[string]bool{
+	"access_key":           true,
+	"access_key_id":        true,
 	"connection_string":    true,
 	"dsn":                  true,
 	"secret_key":           true,
@@ -105,18 +117,39 @@ func redactConfig(cfg map[string]interface{}) map[string]interface{} {
 			out[k] = "[REDACTED]"
 			continue
 		}
-		out[k] = v
+		out[k] = redactValue(v)
 	}
 	return out
 }
 
+func redactValue(v interface{}) interface{} {
+	switch x := v.(type) {
+	case map[string]interface{}:
+		return redactConfig(x)
+	case []interface{}:
+		cp := make([]interface{}, len(x))
+		for i, item := range x {
+			cp[i] = redactValue(item)
+		}
+		return cp
+	default:
+		return v
+	}
+}
+
 func (f *FileStateStore) SaveState(ctx context.Context, jobID string, state *SyncState) error {
+	if err := validateJobID(jobID); err != nil {
+		return err
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.writeJSON(f.statePath(jobID), state)
 }
 
 func (f *FileStateStore) LoadState(ctx context.Context, jobID string) (*SyncState, error) {
+	if err := validateJobID(jobID); err != nil {
+		return nil, err
+	}
 	f.mu.RLock()
 	defer f.mu.RUnlock()
 	var state SyncState
@@ -130,12 +163,18 @@ func (f *FileStateStore) LoadState(ctx context.Context, jobID string) (*SyncStat
 }
 
 func (f *FileStateStore) SaveJob(ctx context.Context, job *SyncJob) error {
+	if err := validateJobID(job.ID); err != nil {
+		return err
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.writeJSON(f.jobPath(job.ID), redactJob(job))
 }
 
 func (f *FileStateStore) LoadJob(ctx context.Context, jobID string) (*SyncJob, error) {
+	if err := validateJobID(jobID); err != nil {
+		return nil, err
+	}
 	f.mu.RLock()
 	defer f.mu.RUnlock()
 	var job SyncJob
@@ -167,6 +206,9 @@ func (f *FileStateStore) ListJobs(ctx context.Context) ([]*SyncJob, error) {
 }
 
 func (f *FileStateStore) DeleteJob(ctx context.Context, jobID string) error {
+	if err := validateJobID(jobID); err != nil {
+		return err
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	_ = os.Remove(f.statePath(jobID))

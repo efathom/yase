@@ -57,15 +57,18 @@ func (he *HybridEngine) sweepExpired(ctx context.Context, defaultTTL time.Durati
 
 	var expiredIDs []uint32
 	collect := func(hit SearchHit) error {
-		// Check explicit per-document _ttl (works regardless of defaultTTL)
+		// Check explicit per-document _ttl (works regardless of defaultTTL).
+		// When a valid _ttl + _ingest_time is present, it takes precedence over
+		// defaultTTL so non-expired explicit TTLs are not deleted prematurely.
 		if ttlStr, ok := hit.Metadata["_ttl"]; ok {
-			ttl, err := time.ParseDuration(ttlStr)
-			if err == nil {
+			if ttl, err := time.ParseDuration(ttlStr); err == nil {
 				if ingestStr, ok := hit.Metadata["_ingest_time"]; ok {
 					ingestUnix, _ := strconv.ParseInt(ingestStr, 10, 64)
-					if ingestUnix > 0 && time.Unix(ingestUnix, 0).Add(ttl).Before(now) {
-						if id, err := strconv.ParseUint(hit.ID, 10, 32); err == nil {
-							expiredIDs = append(expiredIDs, uint32(id))
+					if ingestUnix > 0 {
+						if time.Unix(ingestUnix, 0).Add(ttl).Before(now) {
+							if id, err := strconv.ParseUint(hit.ID, 10, 32); err == nil {
+								expiredIDs = append(expiredIDs, uint32(id))
+							}
 						}
 						return nil
 					}
@@ -87,7 +90,12 @@ func (he *HybridEngine) sweepExpired(ctx context.Context, defaultTTL time.Durati
 		return nil
 	}
 
-	if err := he.BlugeStore.ForEach(ctx, nil, false, collect); err != nil {
+	if err := he.acquire(); err != nil {
+		return 0
+	}
+	err := he.BlugeStore.ForEach(ctx, nil, false, collect)
+	he.release()
+	if err != nil {
 		slog.Error("ttl search error", "error", err)
 		return 0
 	}

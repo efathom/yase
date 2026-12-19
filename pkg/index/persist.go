@@ -222,33 +222,36 @@ func (he *HybridEngine) IsPersistent() bool { return he.store != nil }
 
 // writeSnapshot streams the vector-index state with a trailing CRC32.
 func (he *HybridEngine) writeSnapshot(out io.Writer) error {
+	he.ifMu.RLock()
+	defer he.ifMu.RUnlock()
+	return writeSnapshotState(out, he.VecDim, he.CentroidRate, he.nextID.Load(), he.deadBytes.Load(), he.Graph, he.invertedFiles, he.offsets)
+}
+
+func writeSnapshotState(out io.Writer, vecDim, centroidRate int, nextID, deadBytes uint64, g *hnsw.Graph, inv map[uint32][]uint32, offsets map[uint32]uint64) error {
 	crc := crc32.NewIEEE()
 	w := io.MultiWriter(out, crc)
 
 	hdr := make([]byte, 4+4+4+4+8+8)
 	copy(hdr[0:4], snapshotMagic[:])
 	binary.LittleEndian.PutUint32(hdr[4:8], snapshotVersion)
-	binary.LittleEndian.PutUint32(hdr[8:12], uint32(he.VecDim))
-	binary.LittleEndian.PutUint32(hdr[12:16], uint32(he.CentroidRate))
-	binary.LittleEndian.PutUint64(hdr[16:24], he.nextID.Load())
-	binary.LittleEndian.PutUint64(hdr[24:32], he.deadBytes.Load())
+	binary.LittleEndian.PutUint32(hdr[8:12], uint32(vecDim))
+	binary.LittleEndian.PutUint32(hdr[12:16], uint32(centroidRate))
+	binary.LittleEndian.PutUint64(hdr[16:24], nextID)
+	binary.LittleEndian.PutUint64(hdr[24:32], deadBytes)
 	if _, err := w.Write(hdr); err != nil {
 		return err
 	}
-	if err := he.Graph.Snapshot(w); err != nil {
+	if err := g.Snapshot(w); err != nil {
 		return fmt.Errorf("graph: %w", err)
 	}
 
-	he.ifMu.RLock()
-	defer he.ifMu.RUnlock()
-
 	var b4 [4]byte
 	var b12 [12]byte
-	binary.LittleEndian.PutUint32(b4[:], uint32(len(he.invertedFiles)))
+	binary.LittleEndian.PutUint32(b4[:], uint32(len(inv)))
 	if _, err := w.Write(b4[:]); err != nil {
 		return err
 	}
-	for c, leaves := range he.invertedFiles {
+	for c, leaves := range inv {
 		var e [8]byte
 		binary.LittleEndian.PutUint32(e[0:4], c)
 		binary.LittleEndian.PutUint32(e[4:8], uint32(len(leaves)))
@@ -263,11 +266,11 @@ func (he *HybridEngine) writeSnapshot(out io.Writer) error {
 		}
 	}
 
-	binary.LittleEndian.PutUint32(b4[:], uint32(len(he.offsets)))
+	binary.LittleEndian.PutUint32(b4[:], uint32(len(offsets)))
 	if _, err := w.Write(b4[:]); err != nil {
 		return err
 	}
-	for id, off := range he.offsets {
+	for id, off := range offsets {
 		binary.LittleEndian.PutUint32(b12[0:4], id)
 		binary.LittleEndian.PutUint64(b12[4:12], off)
 		if _, err := w.Write(b12[:]); err != nil {
@@ -292,12 +295,41 @@ func (c *crcReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
+func verifySnapshotCRC(f *os.File) error {
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	size := info.Size()
+	if size < 32+4 {
+		return errors.New("snapshot file too short")
+	}
+	crc := crc32.NewIEEE()
+	if _, err := io.CopyN(crc, f, size-4); err != nil {
+		return fmt.Errorf("read snapshot for crc: %w", err)
+	}
+	var tail [4]byte
+	if _, err := io.ReadFull(f, tail[:]); err != nil {
+		return fmt.Errorf("read checksum: %w", err)
+	}
+	if binary.LittleEndian.Uint32(tail[:]) != crc.Sum32() {
+		return errors.New("snapshot checksum mismatch")
+	}
+	_, err = f.Seek(0, io.SeekStart)
+	return err
+}
+
 func (he *HybridEngine) readSnapshot(path string, hnswCfg hnsw.Config) error {
 	f, err := os.Open(path)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
+	// Verify CRC32 before decoding counts/allocating maps or slices so a
+	// corrupted length field cannot trigger an OOM crash.
+	if err := verifySnapshotCRC(f); err != nil {
+		return err
+	}
 	br := bufio.NewReaderSize(f, 1<<20)
 	r := &crcReader{r: br, crc: crc32.NewIEEE()}
 
@@ -314,6 +346,7 @@ func (he *HybridEngine) readSnapshot(path string, hnswCfg hnsw.Config) error {
 	if dim := int(binary.LittleEndian.Uint32(hdr[8:12])); dim != he.VecDim {
 		return fmt.Errorf("snapshot vecDim %d != configured %d", dim, he.VecDim)
 	}
+	centroidRate := int(binary.LittleEndian.Uint32(hdr[12:16]))
 	nextID := binary.LittleEndian.Uint64(hdr[16:24])
 	dead := binary.LittleEndian.Uint64(hdr[24:32])
 
@@ -370,8 +403,8 @@ func (he *HybridEngine) readSnapshot(path string, hnswCfg hnsw.Config) error {
 			return fmt.Errorf("read offset %d: %w", i, err)
 		}
 		off := binary.LittleEndian.Uint64(b[4:12])
-		if off+vecBytes > used {
-			return fmt.Errorf("corrupt snapshot: offset %d beyond arena watermark %d", off, used)
+		if off > used || vecBytes > used-off || off%4 != 0 {
+			return fmt.Errorf("corrupt snapshot: invalid offset %d (watermark %d)", off, used)
 		}
 		offsets[binary.LittleEndian.Uint32(b[0:4])] = off
 	}
@@ -388,6 +421,9 @@ func (he *HybridEngine) readSnapshot(path string, hnswCfg hnsw.Config) error {
 	he.Graph = g
 	he.EfSearch = g.EfSearch()
 	he.hnswCfg = g.Config()
+	if centroidRate > 0 {
+		he.CentroidRate = centroidRate
+	}
 	he.invertedFiles = inv
 	he.leafCentroid = leafOf
 	he.offsets = offsets
@@ -440,6 +476,9 @@ func (he *HybridEngine) Reconcile(ctx context.Context, embed EmbedBatchFunc, bat
 		}
 		vecs, err := embed(ctx, texts)
 		if err != nil || len(vecs) != len(batch) {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			st.MissingVectors += len(batch)
 			slog.Warn("reconcile: embedding failed", "docs", len(batch), "error", err)
 			batch = batch[:0]

@@ -18,6 +18,7 @@ import (
 	"github.com/efathom/yase/pkg/auth"
 	"github.com/efathom/yase/pkg/collection"
 	"github.com/efathom/yase/pkg/config"
+	"github.com/efathom/yase/pkg/embedder"
 	"github.com/efathom/yase/pkg/logging"
 	"github.com/efathom/yase/pkg/metrics"
 	"github.com/efathom/yase/pkg/pipeline"
@@ -144,8 +145,12 @@ func main() {
 		slog.Error("default embedder missing", "error", err)
 		os.Exit(1)
 	}
+	probeEmb := emb
+	if ce, ok := probeEmb.(interface{ Unwrap() embedder.Embedder }); ok {
+		probeEmb = ce.Unwrap()
+	}
 	health := app.ServeHealth(cfg.Server.HealthPort, func(ctx context.Context) error {
-		_, err := emb.Embed(ctx, "ping")
+		_, err := probeEmb.Embed(ctx, "ping")
 		return err
 	})
 

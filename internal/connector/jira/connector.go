@@ -111,16 +111,26 @@ func (c *Connector) Read(ctx context.Context, streams []connector.ConfiguredStre
 func (c *Connector) Close() error { return nil }
 
 func (c *Connector) readIssues(ctx context.Context, stream connector.ConfiguredStream, state *connector.SyncState, records chan<- connector.Record, errs chan<- error) {
-	// Build JQL
+	// Build JQL WHERE clauses (joined with AND); ORDER BY is appended outside
+	// the AND join so it never generates invalid "AND ORDER BY" syntax.
 	var jqlParts []string
 	if len(c.config.ProjectKeys) > 0 {
-		jqlParts = append(jqlParts, "project IN ("+strings.Join(c.config.ProjectKeys, ",")+")")
+		quoted := make([]string, 0, len(c.config.ProjectKeys))
+		for _, pk := range c.config.ProjectKeys {
+			if !validJiraProjectKey(pk) {
+				connector.SendError(ctx, errs, fmt.Errorf("invalid jira project key: %q", pk))
+				return
+			}
+			quoted = append(quoted, `"`+pk+`"`)
+		}
+		jqlParts = append(jqlParts, "project IN ("+strings.Join(quoted, ",")+")")
 	}
 	if c.config.JQLFilter != "" {
-		jqlParts = append(jqlParts, c.config.JQLFilter)
+		jqlParts = append(jqlParts, "("+c.config.JQLFilter+")")
 	}
 
-	// Incremental: filter by updated timestamp
+	// Incremental: filter by updated timestamp formatted in JQL's required
+	// "yyyy-MM-dd HH:mm" layout (raw ISO-8601 with T/seconds is rejected by Jira).
 	var lastUpdated string
 	if stream.SyncMode == connector.Incremental {
 		if raw := state.GetStreamState(stream.Name); raw != nil {
@@ -130,19 +140,21 @@ func (c *Connector) readIssues(ctx context.Context, stream connector.ConfiguredS
 			_ = json.Unmarshal(raw, &cursorState)
 			lastUpdated = cursorState.LastUpdated
 			if lastUpdated != "" {
-				// Validate the cursor is a timestamp before interpolating into
-				// JQL, preventing injection from a corrupted/edited state file.
 				if !validJiraTimestamp(lastUpdated) {
-					errs <- fmt.Errorf("invalid jira cursor timestamp: %q", lastUpdated)
+					connector.SendError(ctx, errs, fmt.Errorf("invalid jira cursor timestamp: %q", lastUpdated))
 					return
 				}
-				jqlParts = append(jqlParts, fmt.Sprintf("updated >= '%s'", lastUpdated))
+				jqlParts = append(jqlParts, fmt.Sprintf("updated >= '%s'", formatJiraJQLTime(lastUpdated)))
 			}
 		}
 	}
 
-	jqlParts = append(jqlParts, "ORDER BY updated ASC")
 	jql := strings.Join(jqlParts, " AND ")
+	if jql != "" {
+		jql += " ORDER BY updated ASC"
+	} else {
+		jql = "ORDER BY updated ASC"
+	}
 
 	startAt := 0
 	var latestUpdated string
@@ -268,6 +280,36 @@ type jiraComment struct {
 	Body    json.RawMessage `json:"body"` // ADF format
 	Author  *jiraUser       `json:"author"`
 	Created string          `json:"created"`
+}
+
+func validJiraProjectKey(key string) bool {
+	if len(key) == 0 || len(key) > 32 {
+		return false
+	}
+	for i := 0; i < len(key); i++ {
+		ch := key[i]
+		if (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func formatJiraJQLTime(ts string) string {
+	for _, layout := range []string{
+		"2006-01-02T15:04:05.000-0700",
+		"2006-01-02T15:04:05-0700",
+		time.RFC3339Nano,
+		time.RFC3339,
+		"2006-01-02 15:04",
+		"2006-01-02",
+	} {
+		if t, err := time.Parse(layout, ts); err == nil {
+			return t.UTC().Format("2006-01-02 15:04")
+		}
+	}
+	return ts
 }
 
 // validJiraTimestamp reports whether s is a Jira-acceptable timestamp format.

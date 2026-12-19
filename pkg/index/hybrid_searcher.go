@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/efathom/yase/pkg/metrics"
+	"github.com/efathom/yase/pkg/reranker"
 	"github.com/efathom/yase/pkg/vector"
 )
 
@@ -173,16 +174,17 @@ func (he *HybridEngine) HybridSearch(
 	observeStage("exact_rescore")
 
 	// ── Stage 4: Reciprocal Rank Fusion ──
+	rr, rrCand := he.getReranker()
 	rrfTopN := topK
-	if he.Reranker != nil && he.RerankerCandidates > topK {
-		rrfTopN = he.RerankerCandidates
+	if rr != nil && textQuery != "" && rrCand > topK {
+		rrfTopN = rrCand
 	}
 	fused := ReciprocalRankFusion(candidates, rrfTopN)
 	observeStage("rrf_fusion")
 
 	// ── Stage 5: optional cross-encoder reranking ──
-	if he.Reranker != nil && len(fused) > 0 {
-		fused = he.rerank(ctx, textQuery, fused)
+	if rr != nil && textQuery != "" && len(fused) > 0 {
+		fused = he.rerankWith(ctx, rr, textQuery, fused)
 	}
 	if len(fused) > topK {
 		fused = fused[:topK]
@@ -220,7 +222,9 @@ func (he *HybridEngine) annCandidates(q []float32, topK int, filtered bool, cand
 	}
 }
 
-func (he *HybridEngine) rerank(ctx context.Context, query string, fused []ScoredResult) []ScoredResult {
+func (he *HybridEngine) rerankWith(ctx context.Context, rr interface {
+	Rerank(ctx context.Context, query string, documents []string) ([]reranker.RerankResult, error)
+}, query string, fused []ScoredResult) []ScoredResult {
 	ids := make([]uint32, len(fused))
 	for i, r := range fused {
 		ids[i] = r.ID
@@ -230,23 +234,36 @@ func (he *HybridEngine) rerank(ctx context.Context, query string, fused []Scored
 		slog.Error("failed to fetch docs for reranking", "error", err)
 		return fused
 	}
-	texts := make([]string, len(fused))
-	for i, r := range fused {
-		texts[i] = docs[r.ID].Content
+	live := make([]ScoredResult, 0, len(fused))
+	texts := make([]string, 0, len(fused))
+	for _, r := range fused {
+		hit, ok := docs[r.ID]
+		if !ok {
+			continue // deleted between stage 3 and stage 5
+		}
+		live = append(live, r)
+		texts = append(texts, hit.Content)
 	}
-	reranked, err := he.Reranker.Rerank(ctx, query, texts)
+	if len(live) == 0 {
+		return nil
+	}
+	reranked, err := rr.Rerank(ctx, query, texts)
 	if err != nil {
 		slog.Warn("reranker error, falling back to RRF", "error", err)
-		return fused
+		return live
 	}
 	out := make([]ScoredResult, 0, len(reranked))
-	for _, rr := range reranked {
-		if rr.Index >= 0 && rr.Index < len(fused) {
-			out = append(out, fused[rr.Index])
+	seen := make([]bool, len(live))
+	for _, res := range reranked {
+		if res.Index >= 0 && res.Index < len(live) && !seen[res.Index] {
+			seen[res.Index] = true
+			item := live[res.Index]
+			item.FusedScore = float64(res.Score)
+			out = append(out, item)
 		}
 	}
 	if len(out) == 0 {
-		return fused
+		return live
 	}
 	return out
 }

@@ -4,11 +4,70 @@ package storage
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 )
+
+// safeJoin resolves rel under root and rejects absolute paths, null bytes, or
+// any traversal escaping root.
+func safeJoin(root, rel string) (string, error) {
+	if strings.ContainsRune(rel, 0) {
+		return "", errors.New("invalid path: contains null byte")
+	}
+	if filepath.IsAbs(rel) {
+		return "", fmt.Errorf("invalid path %q: must be relative", rel)
+	}
+	absRoot, err := filepath.Abs(root)
+	if err != nil {
+		return "", fmt.Errorf("abs root: %w", err)
+	}
+	absTarget, err := filepath.Abs(filepath.Join(absRoot, rel))
+	if err != nil {
+		return "", fmt.Errorf("abs path: %w", err)
+	}
+	r, err := filepath.Rel(absRoot, absTarget)
+	if err != nil || r == ".." || strings.HasPrefix(r, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("path %q escapes storage root", rel)
+	}
+	return absTarget, nil
+}
+
+// writeAtomicFile writes reader to a temp file in the target directory and
+// renames it into place so concurrent readers never observe partial files.
+func writeAtomicFile(fullPath string, reader io.Reader) (int64, error) {
+	dir := filepath.Dir(fullPath)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return 0, fmt.Errorf("mkdir: %w", err)
+	}
+	tmp, err := os.CreateTemp(dir, ".tmp-*")
+	if err != nil {
+		return 0, fmt.Errorf("create temp: %w", err)
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	n, copyErr := io.Copy(tmp, reader)
+	closeErr := tmp.Close()
+	if copyErr != nil {
+		return 0, fmt.Errorf("write: %w", copyErr)
+	}
+	if closeErr != nil {
+		return 0, fmt.Errorf("close: %w", closeErr)
+	}
+	if err := os.Rename(tmpPath, fullPath); err != nil {
+		return 0, fmt.Errorf("rename: %w", err)
+	}
+	cleanup = false
+	return n, nil
+}
 
 // IndexStore abstracts index segment storage (S3, local FS, etc.)
 type IndexStore interface {
@@ -37,23 +96,19 @@ func NewFSStore(root string) (*FSStore, error) {
 }
 
 func (fs *FSStore) Upload(_ context.Context, path string, reader io.Reader) error {
-	fullPath := filepath.Join(fs.root, path)
-	if err := os.MkdirAll(filepath.Dir(fullPath), 0o755); err != nil {
-		return fmt.Errorf("mkdir: %w", err)
-	}
-	f, err := os.Create(fullPath)
+	fullPath, err := safeJoin(fs.root, path)
 	if err != nil {
-		return fmt.Errorf("create: %w", err)
+		return err
 	}
-	defer f.Close()
-	if _, err := io.Copy(f, reader); err != nil {
-		return fmt.Errorf("write: %w", err)
-	}
-	return nil
+	_, err = writeAtomicFile(fullPath, reader)
+	return err
 }
 
 func (fs *FSStore) Download(_ context.Context, path string) (io.ReadCloser, error) {
-	fullPath := filepath.Join(fs.root, path)
+	fullPath, err := safeJoin(fs.root, path)
+	if err != nil {
+		return nil, err
+	}
 	f, err := os.Open(fullPath)
 	if err != nil {
 		return nil, fmt.Errorf("open: %w", err)
@@ -62,9 +117,12 @@ func (fs *FSStore) Download(_ context.Context, path string) (io.ReadCloser, erro
 }
 
 func (fs *FSStore) List(_ context.Context, prefix string) ([]string, error) {
-	searchDir := filepath.Join(fs.root, prefix)
+	searchDir, err := safeJoin(fs.root, prefix)
+	if err != nil {
+		return nil, err
+	}
 	var paths []string
-	err := filepath.Walk(searchDir, func(path string, info os.FileInfo, err error) error {
+	err = filepath.Walk(searchDir, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
 			return err
 		}
@@ -81,7 +139,11 @@ func (fs *FSStore) List(_ context.Context, prefix string) ([]string, error) {
 }
 
 func (fs *FSStore) Delete(_ context.Context, path string) error {
-	return os.Remove(filepath.Join(fs.root, path))
+	fullPath, err := safeJoin(fs.root, path)
+	if err != nil {
+		return err
+	}
+	return os.Remove(fullPath)
 }
 
 // CachedStore wraps an IndexStore with a local filesystem cache.
@@ -100,11 +162,17 @@ func NewCachedStore(remote IndexStore, cacheDir string) (*CachedStore, error) {
 }
 
 func (c *CachedStore) Upload(ctx context.Context, path string, reader io.Reader) error {
+	if cachePath, err := safeJoin(c.cacheDir, path); err == nil {
+		_ = os.Remove(cachePath)
+	}
 	return c.remote.Upload(ctx, path, reader)
 }
 
 func (c *CachedStore) Download(ctx context.Context, path string) (io.ReadCloser, error) {
-	cachePath := filepath.Join(c.cacheDir, path)
+	cachePath, err := safeJoin(c.cacheDir, path)
+	if err != nil {
+		return nil, err
+	}
 
 	// Check cache
 	if f, err := os.Open(cachePath); err == nil {
@@ -118,20 +186,10 @@ func (c *CachedStore) Download(ctx context.Context, path string) (io.ReadCloser,
 	}
 	defer rc.Close()
 
-	// Write to cache
-	if err := os.MkdirAll(filepath.Dir(cachePath), 0o755); err != nil {
-		return nil, fmt.Errorf("mkdir cache path: %w", err)
-	}
-	f, err := os.Create(cachePath)
-	if err != nil {
-		return nil, fmt.Errorf("create cache file: %w", err)
-	}
-	if _, err := io.Copy(f, rc); err != nil {
-		f.Close()
-		_ = os.Remove(cachePath)
+	// Write atomically to cache so concurrent readers never observe partial files.
+	if _, err := writeAtomicFile(cachePath, rc); err != nil {
 		return nil, fmt.Errorf("write cache: %w", err)
 	}
-	f.Close()
 
 	// Return from cache
 	return os.Open(cachePath)
@@ -142,8 +200,10 @@ func (c *CachedStore) List(ctx context.Context, prefix string) ([]string, error)
 }
 
 func (c *CachedStore) Delete(ctx context.Context, path string) error {
-	// Remove from cache too
-	cachePath := filepath.Join(c.cacheDir, path)
+	cachePath, err := safeJoin(c.cacheDir, path)
+	if err != nil {
+		return err
+	}
 	_ = os.Remove(cachePath)
 	return c.remote.Delete(ctx, path)
 }

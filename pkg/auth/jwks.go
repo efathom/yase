@@ -27,7 +27,8 @@ type JWKSCache struct {
 	RefreshInterval time.Duration
 	Client          *http.Client
 
-	mu          sync.Mutex
+	mu          sync.RWMutex
+	fetchMu     sync.Mutex // serializes outbound fetches without blocking readers
 	keys        map[string]crypto.PublicKey
 	fetchedAt   time.Time
 	lastAttempt time.Time
@@ -35,24 +36,70 @@ type JWKSCache struct {
 
 // NewJWKSCache creates a cache for url.
 func NewJWKSCache(url string) *JWKSCache {
-	return &JWKSCache{URL: url, RefreshInterval: 10 * time.Minute, Client: &http.Client{Timeout: 5 * time.Second}}
+	client := &http.Client{
+		Timeout: 5 * time.Second,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) > 0 && via[0].URL.Scheme == "https" && req.URL.Scheme != "https" {
+				return errors.New("refusing HTTPS-to-HTTP redirect for JWKS")
+			}
+			if len(via) >= 5 {
+				return errors.New("too many redirects")
+			}
+			return nil
+		},
+	}
+	return &JWKSCache{URL: url, RefreshInterval: 10 * time.Minute, Client: client}
 }
 
 const jwksMinRefetch = 30 * time.Second
 
 // Key returns the key with the given kid (or the only key when kid is empty).
 func (c *JWKSCache) Key(ctx context.Context, kid string) (crypto.PublicKey, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
+	// Fast path: check cached keys under read lock without blocking on network I/O.
+	c.mu.RLock()
 	stale := time.Since(c.fetchedAt) > c.RefreshInterval
 	k, ok := c.pick(kid)
-	if (stale || !ok) && time.Since(c.lastAttempt) > jwksMinRefetch {
-		c.lastAttempt = time.Now()
-		if err := c.fetch(ctx); err != nil && c.keys == nil {
-			return nil, fmt.Errorf("fetch JWKS: %w", err)
-		}
+	recentlyAttempted := time.Since(c.lastAttempt) <= jwksMinRefetch
+	c.mu.RUnlock()
+
+	if ok && !stale {
+		return k, nil
+	}
+	if !recentlyAttempted {
+		// Serialize outbound refresh without blocking concurrent readers of cached keys.
+		c.fetchMu.Lock()
+		c.mu.RLock()
+		stale = time.Since(c.fetchedAt) > c.RefreshInterval
 		k, ok = c.pick(kid)
+		recentlyAttempted = time.Since(c.lastAttempt) <= jwksMinRefetch
+		hasKeys := c.keys != nil
+		c.mu.RUnlock()
+
+		var fetchErr error
+		if (stale || !ok) && !recentlyAttempted {
+			// Detach from caller cancellation so an attacker cancelling requests
+			// cannot suppress refreshes or starve legitimate key rotation.
+			fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			keys, err := c.fetchKeys(fetchCtx)
+			cancel()
+
+			c.mu.Lock()
+			c.lastAttempt = time.Now()
+			if err == nil {
+				c.keys = keys
+				c.fetchedAt = time.Now()
+			} else {
+				fetchErr = err
+			}
+			k, ok = c.pick(kid)
+			hasKeys = c.keys != nil
+			c.mu.Unlock()
+		}
+		c.fetchMu.Unlock()
+
+		if fetchErr != nil && !hasKeys {
+			return nil, fmt.Errorf("fetch JWKS: %w", fetchErr)
+		}
 	}
 	if !ok {
 		return nil, fmt.Errorf("no JWKS key for kid %q", kid)
@@ -81,10 +128,10 @@ type jwk struct {
 	Y   string `json:"y"`
 }
 
-func (c *JWKSCache) fetch(ctx context.Context) error {
+func (c *JWKSCache) fetchKeys(ctx context.Context) (map[string]crypto.PublicKey, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.URL, nil)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	client := c.Client
 	if client == nil {
@@ -92,17 +139,17 @@ func (c *JWKSCache) fetch(ctx context.Context) error {
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("HTTP %d", resp.StatusCode)
+		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
 	var set struct {
 		Keys []jwk `json:"keys"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&set); err != nil {
-		return err
+		return nil, err
 	}
 	keys := make(map[string]crypto.PublicKey, len(set.Keys))
 	for _, k := range set.Keys {
@@ -116,11 +163,9 @@ func (c *JWKSCache) fetch(ctx context.Context) error {
 		keys[k.Kid] = pk
 	}
 	if len(keys) == 0 {
-		return errors.New("JWKS contains no usable signing keys")
+		return nil, errors.New("JWKS contains no usable signing keys")
 	}
-	c.keys = keys
-	c.fetchedAt = time.Now()
-	return nil
+	return keys, nil
 }
 
 func b64int(s string) (*big.Int, error) {
@@ -141,6 +186,9 @@ func (k jwk) publicKey() (crypto.PublicKey, error) {
 		}
 		if n.BitLen() < 2048 {
 			return nil, errors.New("RSA key too small")
+		}
+		if !e.IsInt64() || e.Int64() < 2 || e.Int64() > 1<<31-1 {
+			return nil, errors.New("invalid RSA exponent")
 		}
 		return &rsa.PublicKey{N: n, E: int(e.Int64())}, nil
 	case "EC":

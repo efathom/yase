@@ -109,13 +109,16 @@ func toStatus(err error) error {
 // Ingest adds a document, tagging it with the effective tenant. Replacing an
 // existing document ID owned by another tenant is refused.
 func (s *Server) Ingest(ctx context.Context, req *ingestionv1.IngestRequest) (*ingestionv1.IngestResponse, error) {
+	if ac := auth.FromContext(ctx); ac != nil && !ac.HasScope("ingest") {
+		return nil, status.Error(codes.PermissionDenied, "ingest scope required")
+	}
 	tenant := effectiveTenant(ctx, "")
 	eng, err := s.engineFor(ctx, tenant, req.CollectionId)
 	if err != nil {
 		return nil, err
 	}
 	if tenant != "" {
-		existing, err := eng.BlugeStore.GetDocumentsByIDs(ctx, []uint32{req.DocId})
+		existing, err := eng.GetDocumentsByIDs(ctx, []uint32{req.DocId})
 		if err != nil {
 			return nil, toStatus(err)
 		}
@@ -131,10 +134,13 @@ func (s *Server) Ingest(ctx context.Context, req *ingestionv1.IngestRequest) (*i
 		Metadata: auth.InjectTenantMetadata(auth.FromContext(ctx), req.Metadata),
 	}
 	if err := eng.Ingest(ctx, doc); err != nil {
-		return &ingestionv1.IngestResponse{Ok: false}, toStatus(err)
+		return nil, toStatus(err)
 	}
 	return &ingestionv1.IngestResponse{Ok: true}, nil
 }
+
+const maxGRPCTopK = 1000
+const maxGRPCGetDocs = 1000
 
 // Search executes a hybrid BM25 + semantic search on one collection, or on
 // several when cross_collection is set.
@@ -142,6 +148,8 @@ func (s *Server) Search(ctx context.Context, req *ingestionv1.SearchRequest) (*i
 	topK := int(req.TopK)
 	if topK <= 0 {
 		topK = 10
+	} else if topK > maxGRPCTopK {
+		topK = maxGRPCTopK
 	}
 	tenant := effectiveTenant(ctx, req.CallerTenant)
 	filters := tenantFilters(tenant, req.Filters)
@@ -201,12 +209,15 @@ func (s *Server) Search(ctx context.Context, req *ingestionv1.SearchRequest) (*i
 
 // GetDocuments returns stored content for documents the tenant may read.
 func (s *Server) GetDocuments(ctx context.Context, req *ingestionv1.GetDocumentsRequest) (*ingestionv1.GetDocumentsResponse, error) {
+	if len(req.Ids) > maxGRPCGetDocs {
+		return nil, status.Errorf(codes.InvalidArgument, "too many document IDs (max %d)", maxGRPCGetDocs)
+	}
 	tenant := effectiveTenant(ctx, req.CallerTenant)
 	eng, err := s.engineFor(ctx, tenant, req.CollectionId)
 	if err != nil {
 		return nil, err
 	}
-	hits, err := eng.BlugeStore.GetDocumentsByIDs(ctx, req.Ids)
+	hits, err := eng.GetDocumentsByIDs(ctx, req.Ids)
 	if err != nil {
 		return nil, toStatus(err)
 	}

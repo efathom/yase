@@ -6,7 +6,9 @@ metadata:
     app: yase
     component: gateway
 spec:
+  {{- if not .Values.gateway.autoscaling.enabled }}
   replicas: {{ .Values.replicaCount.gateway }}
+  {{- end }}
   selector:
     matchLabels:
       app: yase

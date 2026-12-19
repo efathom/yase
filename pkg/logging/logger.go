@@ -23,10 +23,11 @@ var (
 )
 
 // Setup initializes the global slog logger based on configuration.
-// Closes any previously opened log file to prevent file descriptor leaks.
+// Swaps the global logger before closing any previously opened log file so
+// concurrent goroutines never write to a closed file descriptor.
 func Setup(cfg Config) {
 	level := parseLevel(cfg.Level)
-	output := parseOutput(cfg.Output)
+	output, newFile := parseOutput(cfg.Output)
 
 	var handler slog.Handler
 	opts := &slog.HandlerOptions{Level: level}
@@ -39,15 +40,25 @@ func Setup(cfg Config) {
 	}
 
 	slog.SetDefault(slog.New(handler))
+
+	currentLogFileMu.Lock()
+	oldFile := currentLogFile
+	currentLogFile = newFile
+	currentLogFileMu.Unlock()
+	if oldFile != nil {
+		_ = oldFile.Close()
+	}
 }
 
-// Close releases any file handle opened by Setup.
+// Close resets the global logger to stderr and releases any file handle opened by Setup.
 func Close() {
 	currentLogFileMu.Lock()
-	defer currentLogFileMu.Unlock()
-	if currentLogFile != nil {
-		currentLogFile.Close()
-		currentLogFile = nil
+	oldFile := currentLogFile
+	currentLogFile = nil
+	currentLogFileMu.Unlock()
+	if oldFile != nil {
+		slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stderr, nil)))
+		_ = oldFile.Close()
 	}
 }
 
@@ -64,23 +75,17 @@ func parseLevel(s string) slog.Level {
 	}
 }
 
-func parseOutput(s string) io.Writer {
+func parseOutput(s string) (io.Writer, *os.File) {
 	switch strings.ToLower(s) {
 	case "stdout":
-		return os.Stdout
+		return os.Stdout, nil
 	case "", "stderr":
-		return os.Stderr
+		return os.Stderr, nil
 	default:
-		f, err := os.OpenFile(s, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+		f, err := os.OpenFile(s, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 		if err != nil {
-			return os.Stderr
+			return os.Stderr, nil
 		}
-		currentLogFileMu.Lock()
-		if currentLogFile != nil {
-			currentLogFile.Close()
-		}
-		currentLogFile = f
-		currentLogFileMu.Unlock()
-		return f
+		return f, f
 	}
 }

@@ -33,6 +33,10 @@ func LoadTLSConfig(cfg TLSConfig) (*tls.Config, error) {
 		MinVersion:   tls.VersionTLS12,
 	}
 
+	if cfg.ClientAuth && cfg.CAPath == "" {
+		return nil, fmt.Errorf("tls.ca_path is required when tls.client_auth is enabled")
+	}
+
 	if cfg.CAPath != "" {
 		caCert, err := os.ReadFile(cfg.CAPath)
 		if err != nil {
@@ -60,6 +64,10 @@ func LoadClientTLSConfig(cfg TLSConfig) (*tls.Config, error) {
 
 	tlsCfg := &tls.Config{MinVersion: tls.VersionTLS12}
 
+	if cfg.ClientAuth && cfg.CAPath == "" {
+		return nil, fmt.Errorf("tls.ca_path is required when tls.client_auth is enabled")
+	}
+
 	if cfg.CAPath != "" {
 		caCert, err := os.ReadFile(cfg.CAPath)
 		if err != nil {
@@ -72,6 +80,9 @@ func LoadClientTLSConfig(cfg TLSConfig) (*tls.Config, error) {
 		tlsCfg.RootCAs = pool
 	}
 
+	if (cfg.CertPath != "") != (cfg.KeyPath != "") {
+		return nil, fmt.Errorf("tls.cert_path and tls.key_path must both be set for client certificates")
+	}
 	if cfg.CertPath != "" && cfg.KeyPath != "" {
 		cert, err := tls.LoadX509KeyPair(cfg.CertPath, cfg.KeyPath)
 		if err != nil {

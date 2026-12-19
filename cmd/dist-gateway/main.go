@@ -80,6 +80,21 @@ func main() {
 
 	// Topology sync — polls cluster node for shard→node mapping
 	topoSync := shard.NewTopologySync(*clusterHTTP, searcher, 2*time.Second).SetToken(cfg.Cluster.JoinToken)
+	if cfg.TLS.Enabled {
+		clientTLS, err := auth.LoadClientTLSConfig(auth.TLSConfig{
+			Enabled:  true,
+			CertPath: cfg.TLS.CertPath,
+			KeyPath:  cfg.TLS.KeyPath,
+			CAPath:   cfg.TLS.CAPath,
+		})
+		if err != nil {
+			slog.Error("failed to configure cluster HTTP TLS", "error", err)
+			os.Exit(1)
+		}
+		tr := http.DefaultTransport.(*http.Transport).Clone()
+		tr.TLSClientConfig = clientTLS
+		topoSync.SetHTTPClient(&http.Client{Timeout: 5 * time.Second, Transport: tr})
+	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -98,28 +113,6 @@ func main() {
 		Timeout:  2 * time.Second,
 	}
 
-	// HTTP server
-	mux := http.NewServeMux()
-	mux.HandleFunc("POST /search", func(w http.ResponseWriter, r *http.Request) {
-		handleSearch(w, r, coordinator, emb)
-	})
-	mux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) {
-		writeJSON(w, 200, map[string]string{"status": "ok"})
-	})
-	mux.HandleFunc("GET /ready", func(w http.ResponseWriter, _ *http.Request) {
-		if topoSync.Version() == 0 {
-			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "not_ready", "reason": "no topology"})
-			return
-		}
-		writeJSON(w, 200, map[string]string{"status": "ready"})
-	})
-	mux.HandleFunc("GET /topology", func(w http.ResponseWriter, _ *http.Request) {
-		writeJSON(w, 200, map[string]any{
-			"cluster_http": *clusterHTTP,
-			"version":      topoSync.Version(),
-		})
-	})
-
 	opts := gateway.ChainOptions{
 		BodyLimit:   1 << 20,
 		LoadShedder: auth.NewLoadShedder(200),
@@ -134,8 +127,37 @@ func main() {
 		opts.Authenticator = authn
 	}
 	if rl := app.RateLimiter(cfg); rl != nil {
+		defer rl.Close()
 		opts.RateLimiter = rl
 	}
+
+	// HTTP server
+	mux := http.NewServeMux()
+	requireSearch := func(h http.HandlerFunc) http.Handler {
+		if opts.Authenticator != nil {
+			return auth.RequireScope("search")(h)
+		}
+		return h
+	}
+	mux.Handle("POST /search", requireSearch(func(w http.ResponseWriter, r *http.Request) {
+		handleSearch(w, r, coordinator, emb)
+	}))
+	mux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, 200, map[string]string{"status": "ok"})
+	})
+	mux.HandleFunc("GET /ready", func(w http.ResponseWriter, _ *http.Request) {
+		if topoSync.Version() == 0 {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "not_ready", "reason": "no topology"})
+			return
+		}
+		writeJSON(w, 200, map[string]string{"status": "ready"})
+	})
+	mux.Handle("GET /topology", requireSearch(func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, 200, map[string]any{
+			"cluster_http": *clusterHTTP,
+			"version":      topoSync.Version(),
+		})
+	}))
 
 	addr := fmt.Sprintf(":%d", cfg.Server.HTTPPort)
 	server := app.NewHTTPServer(addr, gateway.Chain(mux, opts))

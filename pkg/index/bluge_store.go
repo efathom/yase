@@ -2,7 +2,6 @@ package index
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"strconv"
 
@@ -31,9 +30,6 @@ const (
 func isReservedField(k string) bool {
 	return k == fieldID || k == fieldContent || k == fieldAll || k == ""
 }
-
-// errStopIteration is used internally to end a match iteration early.
-var errStopIteration = errors.New("stop iteration")
 
 // BlugeStore wraps a Bluge inverted index for BM25 text search and
 // Roaring Bitmap metadata filtering.
@@ -284,20 +280,31 @@ func (b *BlugeStore) SearchWithScores(ctx context.Context, textQ string, filters
 // matches more than limit documents (ids is then incomplete). A limit < 0
 // means unlimited.
 func (b *BlugeStore) FilteredIDs(ctx context.Context, filters map[string]string, limit int) (ids []uint32, overflow bool, err error) {
-	err = b.ForEach(ctx, filters, false, func(h SearchHit) error {
+	reader, err := b.writer.Reader()
+	if err != nil {
+		return nil, false, fmt.Errorf("bluge reader: %w", err)
+	}
+	defer reader.Close()
+
+	dmi, err := reader.Search(ctx, bluge.NewAllMatches(textQuery("", filters)))
+	if err != nil {
+		return nil, false, fmt.Errorf("bluge search: %w", err)
+	}
+	match, err := dmi.Next()
+	for err == nil && match != nil {
 		if limit >= 0 && len(ids) >= limit {
 			overflow = true
-			return errStopIteration
+			return ids, overflow, nil
 		}
-		if id, ok := parseDocID(h.ID); ok {
+		if id, ok := visitID(match); ok {
 			ids = append(ids, id)
 		}
-		return nil
-	})
-	if errors.Is(err, errStopIteration) {
-		err = nil
+		match, err = dmi.Next()
 	}
-	return ids, overflow, err
+	if err != nil {
+		return nil, false, fmt.Errorf("bluge iterate: %w", err)
+	}
+	return ids, overflow, nil
 }
 
 // SearchFiltered returns the set of document IDs matching the metadata

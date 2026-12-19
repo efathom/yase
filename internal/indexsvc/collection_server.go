@@ -114,6 +114,9 @@ func (s *CollectionServer) CollectionStats(ctx context.Context, req *ingestionv1
 // SearchCollection searches one or more collections (the indexer embeds the
 // query per collection when no vector is given).
 func (s *CollectionServer) SearchCollection(ctx context.Context, req *ingestionv1.CollectionSearchRequest) (*ingestionv1.CollectionSearchResponse, error) {
+	if ac := auth.FromContext(ctx); ac != nil && !ac.HasScope("search") {
+		return nil, status.Error(codes.PermissionDenied, "search scope required")
+	}
 	r, err := s.searcher.Search(ctx, &ingestionv1.SearchRequest{
 		Query: req.Query, QueryVector: req.QueryVector, Filters: req.Filters, TopK: req.TopK,
 		CollectionIds: req.CollectionIds, CrossCollection: true,

@@ -58,7 +58,7 @@ func NewLogger(output string) *Logger {
 	case "", "stderr":
 		w = os.Stderr
 	default:
-		f, err := os.OpenFile(output, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+		f, err := os.OpenFile(output, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 		if err != nil {
 			slog.Error("audit: failed to open output, falling back to stderr", "output", output, "error", err)
 			w = os.Stderr
@@ -122,8 +122,12 @@ func (l *Logger) LogAuthFailure(clientIP, reason string) {
 
 // Close releases any file handle held by the audit logger.
 func (l *Logger) Close() error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	if l.closer != nil {
-		return l.closer.Close()
+		err := l.closer.Close()
+		l.closer = nil
+		return err
 	}
 	return nil
 }

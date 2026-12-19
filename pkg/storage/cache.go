@@ -3,9 +3,7 @@ package storage
 import (
 	"context"
 	"fmt"
-	"io"
 	"os"
-	"path/filepath"
 	"sync"
 	"time"
 )
@@ -44,12 +42,17 @@ func NewLocalCache(remote IndexStore, cacheDir string, maxSize int64) (*LocalCac
 // Get returns a local file path for the given remote segment.
 // Downloads on cache miss. Returns the local path for mmap or direct read.
 func (lc *LocalCache) Get(ctx context.Context, remotePath string) (string, error) {
+	localPath, err := safeJoin(lc.cacheDir, remotePath)
+	if err != nil {
+		return "", err
+	}
+
 	lc.mu.Lock()
 	if entry, ok := lc.entries[remotePath]; ok {
 		entry.lastAccess = time.Now()
-		localPath := entry.localPath
+		p := entry.localPath
 		lc.mu.Unlock()
-		return localPath, nil
+		return p, nil
 	}
 	lc.mu.Unlock()
 
@@ -60,24 +63,15 @@ func (lc *LocalCache) Get(ctx context.Context, remotePath string) (string, error
 	}
 	defer rc.Close()
 
-	localPath := filepath.Join(lc.cacheDir, remotePath)
-	if err := os.MkdirAll(filepath.Dir(localPath), 0o755); err != nil {
-		return "", fmt.Errorf("mkdir: %w", err)
-	}
-
-	f, err := os.Create(localPath)
+	n, err := writeAtomicFile(localPath, rc)
 	if err != nil {
-		return "", fmt.Errorf("create: %w", err)
-	}
-
-	n, err := io.Copy(f, rc)
-	f.Close()
-	if err != nil {
-		_ = os.Remove(localPath)
-		return "", fmt.Errorf("write: %w", err)
+		return "", fmt.Errorf("write %s: %w", remotePath, err)
 	}
 
 	lc.mu.Lock()
+	if old, existed := lc.entries[remotePath]; existed {
+		lc.usedSize -= old.size
+	}
 	lc.entries[remotePath] = &cacheEntry{
 		localPath:  localPath,
 		size:       n,
@@ -85,9 +79,10 @@ func (lc *LocalCache) Get(ctx context.Context, remotePath string) (string, error
 	}
 	lc.usedSize += n
 
-	// Evict LRU entries if over capacity
+	// Evict LRU entries if over capacity, never evicting the entry we are
+	// about to return to the caller.
 	if lc.maxSize > 0 {
-		lc.evictLocked()
+		lc.evictLocked(remotePath)
 	}
 	lc.mu.Unlock()
 
@@ -119,19 +114,25 @@ func (lc *LocalCache) EntryCount() int {
 	return len(lc.entries)
 }
 
-// evictLocked removes LRU entries until usedSize < maxSize. Caller must hold mu.
-func (lc *LocalCache) evictLocked() {
+// evictLocked removes LRU entries until usedSize <= maxSize, skipping protectKey.
+// Caller must hold mu.
+func (lc *LocalCache) evictLocked(protectKey string) {
 	for lc.usedSize > lc.maxSize && len(lc.entries) > 0 {
-		// Find LRU entry
 		var lruKey string
 		var lruTime time.Time
-		first := true
+		found := false
 		for k, e := range lc.entries {
-			if first || e.lastAccess.Before(lruTime) {
+			if k == protectKey {
+				continue
+			}
+			if !found || e.lastAccess.Before(lruTime) {
 				lruKey = k
 				lruTime = e.lastAccess
-				first = false
+				found = true
 			}
+		}
+		if !found {
+			break
 		}
 		entry := lc.entries[lruKey]
 		_ = os.Remove(entry.localPath)

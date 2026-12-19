@@ -33,17 +33,23 @@ func NewFileStore(basePath string) (*FileStore, error) {
 }
 
 func (fs *FileStore) Save(ctx context.Context, c *Collection) error {
+	if err := ValidateCollectionID(c.ID); err != nil {
+		return err
+	}
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
 
 	dir := filepath.Join(fs.basePath, c.ID)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("create collection dir: %w", err)
 	}
 	return fs.writeJSON(fs.metadataPath(c.ID), c)
 }
 
 func (fs *FileStore) Load(ctx context.Context, id string) (*Collection, error) {
+	if err := ValidateCollectionID(id); err != nil {
+		return nil, err
+	}
 	fs.mu.RLock()
 	defer fs.mu.RUnlock()
 
@@ -78,6 +84,9 @@ func (fs *FileStore) List(ctx context.Context) ([]*Collection, error) {
 }
 
 func (fs *FileStore) Delete(ctx context.Context, id string) error {
+	if err := ValidateCollectionID(id); err != nil {
+		return err
+	}
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
 	return os.RemoveAll(filepath.Join(fs.basePath, id))
@@ -93,7 +102,7 @@ func (fs *FileStore) writeJSON(path string, v interface{}) error {
 		return err
 	}
 	tmp := path + ".tmp"
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
 		return err
 	}
@@ -107,7 +116,10 @@ func (fs *FileStore) writeJSON(path string, v interface{}) error {
 		_ = os.Remove(tmp)
 		return err
 	}
-	f.Close()
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
 
 	if err := os.Rename(tmp, path); err != nil {
 		_ = os.Remove(tmp)

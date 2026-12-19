@@ -20,14 +20,17 @@ type BackoffConfig struct {
 	BaseDelay  time.Duration // default 1s
 }
 
+const defaultMaxResponseBytes = 50 << 20 // 50 MiB
+
 // HTTPConnectorBase provides reusable HTTP functionality for REST API connectors.
 // Handles authentication, rate limiting, pagination, and retry with backoff.
 type HTTPConnectorBase struct {
-	BaseURL     string
-	Client      *http.Client
-	Auth        Authenticator
-	RateLimiter *rate.Limiter
-	Backoff     BackoffConfig
+	BaseURL          string
+	Client           *http.Client
+	Auth             Authenticator
+	RateLimiter      *rate.Limiter
+	Backoff          BackoffConfig
+	MaxResponseBytes int64 // 0 defaults to 50 MiB
 }
 
 // NewHTTPConnectorBase creates an HTTP connector base with sensible defaults.
@@ -36,7 +39,21 @@ func NewHTTPConnectorBase(baseURL string, auth Authenticator, requestsPerSecond 
 		requestsPerSecond = 10 // default: 10 req/s
 	}
 
-	client := &http.Client{Timeout: 30 * time.Second}
+	baseParsed, _ := url.Parse(baseURL)
+	client := &http.Client{
+		Timeout: 30 * time.Second,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return fmt.Errorf("stopped after 5 redirects")
+			}
+			// Never forward custom auth headers (e.g., X-API-Key) across origins.
+			if baseParsed != nil && (req.URL.Host != baseParsed.Host || req.URL.Scheme != baseParsed.Scheme) {
+				req.Header.Del("Authorization")
+				req.Header.Del("X-API-Key")
+			}
+			return nil
+		},
+	}
 
 	// Apply transport-level TLS (mTLS) if the authenticator provides it.
 	if tc, ok := auth.(TLSConfigurer); ok {
@@ -47,18 +64,30 @@ func NewHTTPConnectorBase(baseURL string, auth Authenticator, requestsPerSecond 
 		}
 	}
 
+	burst := int(math.Ceil(requestsPerSecond))
+	if burst < 1 {
+		burst = 1
+	}
+
 	return &HTTPConnectorBase{
-		BaseURL:     baseURL,
-		Client:      client,
-		Auth:        auth,
-		RateLimiter: rate.NewLimiter(rate.Limit(requestsPerSecond), int(requestsPerSecond)),
-		Backoff:     BackoffConfig{MaxRetries: 4, BaseDelay: time.Second},
+		BaseURL:          baseURL,
+		Client:           client,
+		Auth:             auth,
+		RateLimiter:      rate.NewLimiter(rate.Limit(requestsPerSecond), burst),
+		Backoff:          BackoffConfig{MaxRetries: 4, BaseDelay: time.Second},
+		MaxResponseBytes: defaultMaxResponseBytes,
 	}
 }
 
 // DoRequest executes an HTTP request with auth, rate limiting, and retry.
 func (h *HTTPConnectorBase) DoRequest(ctx context.Context, method, path string, body io.Reader) (*http.Response, []byte, error) {
 	fullURL := h.BaseURL + path
+	baseParsed, baseErr := url.Parse(h.BaseURL)
+	reqParsed, reqErr := url.Parse(fullURL)
+	if baseErr == nil && reqErr == nil && baseParsed.Host != "" &&
+		(reqParsed.Host != baseParsed.Host || reqParsed.Scheme != baseParsed.Scheme) {
+		return nil, nil, fmt.Errorf("refusing request to unexpected origin %q (expected %q)", reqParsed.Host, baseParsed.Host)
+	}
 
 	// Buffer body for retries — io.Reader is consumed on first attempt
 	var bodyBytes []byte
@@ -70,11 +99,23 @@ func (h *HTTPConnectorBase) DoRequest(ctx context.Context, method, path string, 
 		}
 	}
 
+	maxBytes := h.MaxResponseBytes
+	if maxBytes <= 0 {
+		maxBytes = defaultMaxResponseBytes
+	}
+
 	var lastErr error
 	for attempt := 0; attempt <= h.Backoff.MaxRetries; attempt++ {
 		if attempt > 0 {
-			backoff := time.Duration(math.Pow(2, float64(attempt-1))) * h.Backoff.BaseDelay
-			jitter := time.Duration(rand.Int63n(int64(backoff / 2)))
+			baseDelay := h.Backoff.BaseDelay
+			if baseDelay <= 0 {
+				baseDelay = time.Second
+			}
+			backoff := time.Duration(math.Pow(2, float64(attempt-1))) * baseDelay
+			var jitter time.Duration
+			if half := int64(backoff / 2); half > 0 {
+				jitter = time.Duration(rand.Int63n(half))
+			}
 			select {
 			case <-ctx.Done():
 				return nil, nil, ctx.Err()
@@ -83,8 +124,10 @@ func (h *HTTPConnectorBase) DoRequest(ctx context.Context, method, path string, 
 		}
 
 		// Rate limit
-		if err := h.RateLimiter.Wait(ctx); err != nil {
-			return nil, nil, fmt.Errorf("rate limiter: %w", err)
+		if h.RateLimiter != nil {
+			if err := h.RateLimiter.Wait(ctx); err != nil {
+				return nil, nil, fmt.Errorf("rate limiter: %w", err)
+			}
 		}
 
 		var bodyReader io.Reader
@@ -106,19 +149,22 @@ func (h *HTTPConnectorBase) DoRequest(ctx context.Context, method, path string, 
 
 		resp, err := h.Client.Do(req)
 		if err != nil {
+			if ctx.Err() != nil {
+				return nil, nil, ctx.Err()
+			}
 			lastErr = err
 			continue
 		}
 
-		respBody, err := io.ReadAll(resp.Body)
+		respBody, err := ReadLimited(resp.Body, maxBytes)
 		resp.Body.Close()
 		if err != nil {
 			lastErr = fmt.Errorf("read body: %w", err)
 			continue
 		}
 
-		// Refresh auth on 401/403 and retry
-		if resp.StatusCode == 401 || resp.StatusCode == 403 {
+		// Refresh auth on 401 and retry (403 is a permanent permissions error).
+		if resp.StatusCode == 401 {
 			if h.Auth != nil {
 				if err := h.Auth.Refresh(ctx); err != nil {
 					lastErr = fmt.Errorf("auth refresh: %w", err)

@@ -26,28 +26,31 @@ type Scheduler struct {
 	cancelFuncs map[string]context.CancelFunc
 	mu          sync.RWMutex
 	wg          sync.WaitGroup // tracks in-flight executeJob goroutines
+	stopCtx     context.Context
+	stopCancel  context.CancelFunc
+	stopped     bool
 }
 
 // NewScheduler creates a connector sync scheduler.
 func NewScheduler(registry *Registry, stateStore StateStore, sink RecordSink) *Scheduler {
+	stopCtx, stopCancel := context.WithCancel(context.Background())
 	return &Scheduler{
-		registry:   registry,
-		stateStore: stateStore,
-		sink:       sink,
-		cron:       cron.New(),
-		jobs:       make(map[string]*SyncJob),
-		cronIDs:    make(map[string]cron.EntryID),
+		registry:    registry,
+		stateStore:  stateStore,
+		sink:        sink,
+		cron:        cron.New(),
+		jobs:        make(map[string]*SyncJob),
+		cronIDs:     make(map[string]cron.EntryID),
+		cancelFuncs: make(map[string]context.CancelFunc),
+		stopCtx:     stopCtx,
+		stopCancel:  stopCancel,
 	}
 }
 
 // Add registers a sync job with the scheduler. If the job has a cron schedule,
 // it will be executed automatically. CDC/streaming jobs (empty schedule) run continuously.
 func (s *Scheduler) Add(job *SyncJob) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	if job.State == nil {
-		// Try to restore state from store
 		state, err := s.stateStore.LoadState(context.Background(), job.ID)
 		if err == nil {
 			job.State = state
@@ -56,20 +59,29 @@ func (s *Scheduler) Add(job *SyncJob) error {
 		}
 	}
 
-	s.jobs[job.ID] = job
-
+	s.mu.Lock()
+	if oldCronID, ok := s.cronIDs[job.ID]; ok {
+		s.cron.Remove(oldCronID)
+		delete(s.cronIDs, job.ID)
+	}
 	if job.Schedule != "" {
+		jobID := job.ID
 		id, err := s.cron.AddFunc(job.Schedule, func() {
-			s.executeJob(job.ID)
+			s.launchJob(jobID)
 		})
 		if err != nil {
+			s.mu.Unlock()
 			return err
 		}
 		s.cronIDs[job.ID] = id
 	}
+	s.jobs[job.ID] = job
+	snap := *job
+	snap.State = job.State.Clone()
+	s.mu.Unlock()
 
-	// Persist job
-	_ = s.stateStore.SaveJob(context.Background(), job)
+	// Persist job outside s.mu
+	_ = s.stateStore.SaveJob(context.Background(), &snap)
 
 	return nil
 }
@@ -79,29 +91,64 @@ var ErrJobRunning = fmt.Errorf("job is already running")
 
 // Trigger manually starts a sync job immediately.
 func (s *Scheduler) Trigger(jobID string) error {
-	s.mu.RLock()
+	s.mu.Lock()
+	if s.stopped {
+		s.mu.Unlock()
+		return fmt.Errorf("scheduler is stopped")
+	}
 	job, ok := s.jobs[jobID]
-	s.mu.RUnlock()
 	if !ok {
+		s.mu.Unlock()
 		return fmt.Errorf("job %q not found", jobID)
 	}
 	if job.Status == JobRunning {
+		s.mu.Unlock()
 		return ErrJobRunning
 	}
-	go s.executeJob(jobID)
+	job.Status = JobRunning
+	job.LastError = ""
+	job.RecordsRead = 0
+	s.wg.Add(1)
+	s.mu.Unlock()
+
+	go s.runStartedJob(jobID)
 	return nil
+}
+
+// launchJob atomically claims a non-running job and starts it on a tracked goroutine.
+func (s *Scheduler) launchJob(jobID string) {
+	s.mu.Lock()
+	if s.stopped {
+		s.mu.Unlock()
+		return
+	}
+	job, ok := s.jobs[jobID]
+	if !ok || job.Status == JobRunning {
+		s.mu.Unlock()
+		return
+	}
+	job.Status = JobRunning
+	job.LastError = ""
+	job.RecordsRead = 0
+	s.wg.Add(1)
+	s.mu.Unlock()
+
+	go s.runStartedJob(jobID)
 }
 
 // Remove stops and removes a sync job.
 func (s *Scheduler) Remove(jobID string) error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	if cronID, ok := s.cronIDs[jobID]; ok {
 		s.cron.Remove(cronID)
 		delete(s.cronIDs, jobID)
 	}
+	if cancel, ok := s.cancelFuncs[jobID]; ok {
+		cancel()
+		delete(s.cancelFuncs, jobID)
+	}
 	delete(s.jobs, jobID)
+	s.mu.Unlock()
 
 	return s.stateStore.DeleteJob(context.Background(), jobID)
 }
@@ -114,8 +161,9 @@ func (s *Scheduler) Status(jobID string) (*SyncJob, error) {
 	if !ok {
 		return nil, nil
 	}
-	copy := *job
-	return &copy, nil
+	cp := *job
+	cp.State = job.State.Clone()
+	return &cp, nil
 }
 
 // ListJobs returns snapshots of all registered sync jobs.
@@ -124,7 +172,9 @@ func (s *Scheduler) ListJobs() []SyncJob {
 	defer s.mu.RUnlock()
 	jobs := make([]SyncJob, 0, len(s.jobs))
 	for _, j := range s.jobs {
-		jobs = append(jobs, *j)
+		cp := *j
+		cp.State = j.State.Clone()
+		jobs = append(jobs, cp)
 	}
 	return jobs
 }
@@ -135,12 +185,16 @@ func (s *Scheduler) Start(ctx context.Context) error {
 
 	// Start CDC/streaming jobs (empty schedule) immediately
 	s.mu.RLock()
+	var streamingIDs []string
 	for id, job := range s.jobs {
 		if job.Schedule == "" {
-			go s.executeJob(id)
+			streamingIDs = append(streamingIDs, id)
 		}
 	}
 	s.mu.RUnlock()
+	for _, id := range streamingIDs {
+		s.launchJob(id)
+	}
 
 	<-ctx.Done()
 	s.Stop()
@@ -148,10 +202,11 @@ func (s *Scheduler) Start(ctx context.Context) error {
 }
 
 // Stop shuts down the cron scheduler, cancels running jobs, and waits for
-// in-flight jobs to finish before returning.
+// in-flight jobs to finish before returning. Safe to call multiple times.
 func (s *Scheduler) Stop() {
-	// Cancel all running jobs
 	s.mu.Lock()
+	s.stopped = true
+	s.stopCancel()
 	for _, cancel := range s.cancelFuncs {
 		cancel()
 	}
@@ -164,24 +219,23 @@ func (s *Scheduler) Stop() {
 	s.wg.Wait()
 }
 
-func (s *Scheduler) executeJob(jobID string) {
-	s.mu.Lock()
+func (s *Scheduler) runStartedJob(jobID string) {
+	defer s.wg.Done()
+
+	s.mu.RLock()
 	job, ok := s.jobs[jobID]
 	if !ok {
-		s.mu.Unlock()
+		s.mu.RUnlock()
 		return
 	}
-	if job.Status == JobRunning {
-		s.mu.Unlock()
-		return
-	}
-	job.Status = JobRunning
-	job.LastError = ""
-	job.RecordsRead = 0
-	s.mu.Unlock()
+	cfg := job.ConnectorCfg
+	streams := append([]ConfiguredStream(nil), job.Streams...)
+	collectionID := job.CollectionID
+	mode := job.Mode
+	// Clone state so a failed sink never advances the durable in-memory cursor.
+	runState := job.State.Clone()
+	s.mu.RUnlock()
 
-	s.wg.Add(1)
-	defer s.wg.Done()
 	defer func() {
 		if r := recover(); r != nil {
 			SyncStatus.WithLabelValues(jobID).Set(2) // failed
@@ -197,17 +251,18 @@ func (s *Scheduler) executeJob(jobID string) {
 		}
 	}()
 
-	slog.Info("connector: starting sync job", "job_id", job.ID, "type", job.ConnectorCfg.Type, "mode", job.Mode)
+	slog.Info("connector: starting sync job", "job_id", jobID, "type", cfg.Type, "mode", mode)
 	startTime := time.Now()
-	SyncStatus.WithLabelValues(job.ID).Set(1) // running
+	SyncStatus.WithLabelValues(jobID).Set(1) // running
 
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(s.stopCtx)
 	defer cancel()
 
-	// Store cancel func for graceful shutdown
+	// Store cancel func for graceful shutdown / Remove
 	s.mu.Lock()
-	if s.cancelFuncs == nil {
-		s.cancelFuncs = make(map[string]context.CancelFunc)
+	if _, stillExists := s.jobs[jobID]; !stillExists {
+		s.mu.Unlock()
+		return
 	}
 	s.cancelFuncs[jobID] = cancel
 	s.mu.Unlock()
@@ -218,76 +273,103 @@ func (s *Scheduler) executeJob(jobID string) {
 	}()
 
 	// Create connector
-	conn, err := s.registry.Create(job.ConnectorCfg)
+	conn, err := s.registry.Create(cfg)
 	if err != nil {
-		s.failJob(job, fmt.Errorf("create connector: %w", err))
+		s.failJob(jobID, fmt.Errorf("create connector: %w", err))
 		return
 	}
 	defer conn.Close()
 
 	// Validate connectivity
 	if err := conn.Validate(ctx); err != nil {
-		s.failJob(job, fmt.Errorf("validate: %w", err))
+		s.failJob(jobID, fmt.Errorf("validate: %w", err))
 		return
 	}
 
-	// Read records
-	records, errs := conn.Read(ctx, job.Streams, job.State)
+	// Read records into cloned runState
+	records, errs := conn.Read(ctx, streams, runState)
 
 	// Count records and inject collection ID as they flow through
 	countedRecords := make(chan Record, 100)
 	go func() {
 		defer close(countedRecords)
 		for r := range records {
-			// Inject collection routing metadata
-			if job.CollectionID != "" {
-				if r.Metadata == nil {
-					r.Metadata = make(map[string]string)
+			if collectionID != "" {
+				meta := make(map[string]string, len(r.Metadata)+1)
+				for k, v := range r.Metadata {
+					meta[k] = v
 				}
-				r.Metadata["_collection_id"] = job.CollectionID
+				meta["_collection_id"] = collectionID
+				r.Metadata = meta
 			}
 			s.mu.Lock()
-			job.RecordsRead++
+			if j, ok := s.jobs[jobID]; ok {
+				j.RecordsRead++
+			}
 			s.mu.Unlock()
-			countedRecords <- r
+			select {
+			case countedRecords <- r:
+			case <-ctx.Done():
+				return
+			}
 		}
 	}()
 
 	// Process through sink
 	if err := s.sink(ctx, countedRecords, errs); err != nil {
-		s.failJob(job, fmt.Errorf("sink: %w", err))
+		s.failJob(jobID, fmt.Errorf("sink: %w", err))
 		return
 	}
 
-	// Persist state
-	if err := s.stateStore.SaveState(ctx, job.ID, job.State); err != nil {
-		slog.Error("connector: failed to save state", "job_id", job.ID, "error", err)
+	// Sink succeeded — persist state and commit runState in memory.
+	if err := s.stateStore.SaveState(ctx, jobID, runState); err != nil {
+		slog.Error("connector: failed to save state", "job_id", jobID, "error", err)
 	}
 
 	elapsed := time.Since(startTime)
+	var snap *SyncJob
+	var recordsRead int64
 	s.mu.Lock()
-	job.Status = JobCompleted
-	job.LastSyncAt = time.Now()
+	if j, ok := s.jobs[jobID]; ok {
+		j.State = runState
+		j.Status = JobCompleted
+		j.LastSyncAt = time.Now()
+		recordsRead = j.RecordsRead
+		cp := *j
+		cp.State = j.State.Clone()
+		snap = &cp
+	}
 	s.mu.Unlock()
 
-	_ = s.stateStore.SaveJob(ctx, job)
+	if snap != nil {
+		_ = s.stateStore.SaveJob(ctx, snap)
+	}
 
-	SyncDuration.WithLabelValues(job.ID, string(job.Mode)).Observe(elapsed.Seconds())
-	SyncStatus.WithLabelValues(job.ID).Set(3) // completed
-	LastSyncTimestamp.WithLabelValues(job.ID).SetToCurrentTime()
-	RecordsReadTotal.WithLabelValues(job.ID, "all").Add(float64(job.RecordsRead))
-	slog.Info("connector: job completed", "job_id", job.ID, "records", job.RecordsRead, "duration", elapsed)
+	SyncDuration.WithLabelValues(jobID, string(mode)).Observe(elapsed.Seconds())
+	SyncStatus.WithLabelValues(jobID).Set(3) // completed
+	LastSyncTimestamp.WithLabelValues(jobID).SetToCurrentTime()
+	RecordsReadTotal.WithLabelValues(jobID, "all").Add(float64(recordsRead))
+	slog.Info("connector: job completed", "job_id", jobID, "records", recordsRead, "duration", elapsed)
 }
 
-func (s *Scheduler) failJob(job *SyncJob, err error) {
-	SyncStatus.WithLabelValues(job.ID).Set(2) // failed
-	RecordsErrorsTotal.WithLabelValues(job.ID, "all").Inc()
-	slog.Error("connector: job failed", "job_id", job.ID, "error", err)
+func (s *Scheduler) failJob(jobID string, err error) {
+	SyncStatus.WithLabelValues(jobID).Set(2) // failed
+	RecordsErrorsTotal.WithLabelValues(jobID, "all").Inc()
+	slog.Error("connector: job failed", "job_id", jobID, "error", err)
+
+	var snap *SyncJob
 	s.mu.Lock()
-	job.Status = JobFailed
-	job.LastError = err.Error()
-	job.LastSyncAt = time.Now()
+	if j, ok := s.jobs[jobID]; ok {
+		j.Status = JobFailed
+		j.LastError = err.Error()
+		j.LastSyncAt = time.Now()
+		cp := *j
+		cp.State = j.State.Clone()
+		snap = &cp
+	}
 	s.mu.Unlock()
 
-	_ = s.stateStore.SaveJob(context.Background(), job)
+	if snap != nil {
+		_ = s.stateStore.SaveJob(context.Background(), snap)
+	}
 }

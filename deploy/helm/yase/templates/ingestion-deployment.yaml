@@ -21,10 +21,14 @@ spec:
         prometheus.io/port: "{{ .Values.metrics.port }}"
     spec:
       serviceAccountName: {{ include "yase.serviceAccountName" . }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
       containers:
         - name: ingestion
           image: "{{ .Values.image.repository }}/ingestion:{{ .Values.image.tag }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            {{- toYaml .Values.containerSecurityContext | nindent 12 }}
           ports:
             - containerPort: {{ .Values.ingestion.port }}
               name: grpc
@@ -41,13 +45,19 @@ spec:
               value: "{{ .Values.redis.addr }}"
             - name: YASE_METRICS_ADDR
               value: ":{{ .Values.metrics.port }}"
+            {{- include "yase.authEnv" . | nindent 12 }}
           resources:
             {{- toYaml .Values.ingestion.resources | nindent 12 }}
           readinessProbe:
-            tcpSocket:
-              port: grpc
+            grpc:
+              port: {{ .Values.ingestion.port }}
             initialDelaySeconds: 5
             periodSeconds: 10
+          livenessProbe:
+            grpc:
+              port: {{ .Values.ingestion.port }}
+            initialDelaySeconds: 15
+            periodSeconds: 20
 ---
 apiVersion: v1
 kind: Service

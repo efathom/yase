@@ -2,9 +2,11 @@ package shard
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/efathom/yase/internal/query"
 	"github.com/efathom/yase/pkg/index"
@@ -22,8 +24,10 @@ import (
 type RemoteShardSearcher struct {
 	mu       sync.RWMutex
 	conns    map[string]*grpc.ClientConn // nodeAddr → conn
+	active   map[string]bool             // currently known replica addresses
 	replicas map[uint32][]string         // shardID → replica addresses
-	next     atomic.Uint64               // round-robin cursor
+	closed   bool
+	next     atomic.Uint64 // round-robin cursor
 	dialOpts []grpc.DialOption
 }
 
@@ -37,6 +41,7 @@ func NewRemoteShardSearcher(opts ...grpc.DialOption) *RemoteShardSearcher {
 	}
 	return &RemoteShardSearcher{
 		conns:    make(map[string]*grpc.ClientConn),
+		active:   make(map[string]bool),
 		replicas: make(map[uint32][]string),
 		dialOpts: opts,
 	}
@@ -47,6 +52,9 @@ func NewRemoteShardSearcher(opts ...grpc.DialOption) *RemoteShardSearcher {
 func (r *RemoteShardSearcher) UpdateTopology(shardReplicas map[uint32][]string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.closed {
+		return
+	}
 
 	active := make(map[string]bool)
 	for _, addrs := range shardReplicas {
@@ -60,6 +68,7 @@ func (r *RemoteShardSearcher) UpdateTopology(shardReplicas map[uint32][]string) 
 			delete(r.conns, addr)
 		}
 	}
+	r.active = active
 
 	r.replicas = make(map[uint32][]string, len(shardReplicas))
 	for k, v := range shardReplicas {
@@ -97,13 +106,28 @@ func (r *RemoteShardSearcher) SearchShard(ctx context.Context, shardID uint32, q
 			lastErr = fmt.Errorf("connect to %s: %w", addr, err)
 			continue
 		}
-		resp, err := client.SearchShard(ctx, &ingestionv1.ShardSearchRequest{
+		// Split remaining deadline across remaining replica attempts so one
+		// hung replica cannot starve failover to healthy replicas.
+		attemptCtx := ctx
+		var attemptCancel context.CancelFunc
+		if remaining := len(addrs) - i; remaining > 1 {
+			if dl, ok := ctx.Deadline(); ok {
+				budget := time.Until(dl) / time.Duration(remaining)
+				if budget > 0 {
+					attemptCtx, attemptCancel = context.WithTimeout(ctx, budget)
+				}
+			}
+		}
+		resp, err := client.SearchShard(attemptCtx, &ingestionv1.ShardSearchRequest{
 			ShardId:     shardID,
 			Query:       queryText,
 			QueryVector: queryVec,
 			Filters:     filters,
 			TopK:        int32(topK),
 		})
+		if attemptCancel != nil {
+			attemptCancel()
+		}
 		if err != nil {
 			lastErr = fmt.Errorf("replica %s: %w", addr, err)
 			if !retryable(err) {
@@ -129,11 +153,29 @@ func (r *RemoteShardSearcher) SearchShard(ctx context.Context, shardID uint32, q
 }
 
 func (r *RemoteShardSearcher) getClient(addr string) (ingestionv1.ShardSearchServiceClient, error) {
+	// Fast path: RLock for already-connected replicas so concurrent queries
+	// do not serialize on a single mutex.
+	r.mu.RLock()
+	if r.closed {
+		r.mu.RUnlock()
+		return nil, errors.New("shard searcher closed")
+	}
+	if conn, ok := r.conns[addr]; ok {
+		r.mu.RUnlock()
+		return ingestionv1.NewShardSearchServiceClient(conn), nil
+	}
+	r.mu.RUnlock()
+
 	r.mu.Lock()
 	defer r.mu.Unlock()
-
+	if r.closed {
+		return nil, errors.New("shard searcher closed")
+	}
 	if conn, ok := r.conns[addr]; ok {
 		return ingestionv1.NewShardSearchServiceClient(conn), nil
+	}
+	if len(r.active) > 0 && !r.active[addr] {
+		return nil, fmt.Errorf("replica %s no longer in active topology", addr)
 	}
 
 	conn, err := grpc.NewClient(addr, r.dialOpts...)
@@ -148,9 +190,12 @@ func (r *RemoteShardSearcher) getClient(addr string) (ingestionv1.ShardSearchSer
 func (r *RemoteShardSearcher) Close() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	for _, conn := range r.conns {
+	r.closed = true
+	for addr, conn := range r.conns {
 		conn.Close()
+		delete(r.conns, addr)
 	}
+	r.active = nil
 }
 
 // Verify interface compliance.

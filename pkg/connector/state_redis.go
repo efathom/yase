@@ -50,11 +50,14 @@ func (r *RedisStateStore) LoadState(ctx context.Context, jobID string) (*SyncSta
 }
 
 func (r *RedisStateStore) SaveJob(ctx context.Context, job *SyncJob) error {
+	if err := validateJobID(job.ID); err != nil {
+		return err
+	}
 	data, err := json.Marshal(redactJob(job))
 	if err != nil {
 		return err
 	}
-	pipe := r.client.Pipeline()
+	pipe := r.client.TxPipeline()
 	pipe.Set(ctx, redisJobPrefix+job.ID, data, 0)
 	pipe.SAdd(ctx, redisJobSetKey, job.ID)
 	_, err = pipe.Exec(ctx)
@@ -82,20 +85,39 @@ func (r *RedisStateStore) ListJobs(ctx context.Context) ([]*SyncJob, error) {
 	if err != nil {
 		return nil, fmt.Errorf("redis list jobs: %w", err)
 	}
+	if len(ids) == 0 {
+		return nil, nil
+	}
+
+	keys := make([]string, len(ids))
+	for i, id := range ids {
+		keys[i] = redisJobPrefix + id
+	}
+	vals, err := r.client.MGet(ctx, keys...).Result()
+	if err != nil {
+		return nil, fmt.Errorf("redis mget jobs: %w", err)
+	}
 
 	var jobs []*SyncJob
-	for _, id := range ids {
-		job, err := r.LoadJob(ctx, id)
-		if err != nil {
+	for _, raw := range vals {
+		if raw == nil {
 			continue
 		}
-		jobs = append(jobs, job)
+		str, ok := raw.(string)
+		if !ok {
+			continue
+		}
+		var job SyncJob
+		if err := json.Unmarshal([]byte(str), &job); err != nil {
+			return nil, fmt.Errorf("unmarshal job: %w", err)
+		}
+		jobs = append(jobs, &job)
 	}
 	return jobs, nil
 }
 
 func (r *RedisStateStore) DeleteJob(ctx context.Context, jobID string) error {
-	pipe := r.client.Pipeline()
+	pipe := r.client.TxPipeline()
 	pipe.Del(ctx, redisJobPrefix+jobID)
 	pipe.Del(ctx, redisStatePrefix+jobID)
 	pipe.SRem(ctx, redisJobSetKey, jobID)

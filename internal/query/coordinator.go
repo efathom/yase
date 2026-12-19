@@ -3,8 +3,10 @@ package query
 import (
 	"context"
 	"fmt"
+	"sort"
 	"time"
 
+	"github.com/efathom/yase/pkg/auth"
 	"github.com/efathom/yase/pkg/index"
 )
 
@@ -56,8 +58,26 @@ func (c *Coordinator) Search(ctx context.Context, req *SearchRequest) (*SearchRe
 		return &SearchResponse{}, nil
 	}
 
-	// 2. Merge embedded alias filters with query filters
-	mergedFilters := mergeFilters(aliasFilters, req.Filters)
+	// 2. Merge embedded alias filters with query filters, then enforce the
+	// authenticated caller's tenant so neither query nor alias filters can
+	// override tenant isolation.
+	mergedFilters := auth.InjectTenantFilter(auth.FromContext(ctx), mergeFilters(aliasFilters, req.Filters))
+
+	// Deduplicate shard IDs so a misconfigured alias cannot double-query a shard.
+	seenShards := make(map[uint32]struct{}, len(shardIDs))
+	uniqueShards := make([]uint32, 0, len(shardIDs))
+	for _, sid := range shardIDs {
+		if _, dup := seenShards[sid]; !dup {
+			seenShards[sid] = struct{}{}
+			uniqueShards = append(uniqueShards, sid)
+		}
+	}
+	shardIDs = uniqueShards
+
+	topK := req.TopK
+	if topK <= 0 {
+		topK = 10
+	}
 
 	// 3. Scatter: fan-out to all shards with deadline
 	timeout := c.Timeout
@@ -76,7 +96,7 @@ func (c *Coordinator) Search(ctx context.Context, req *SearchRequest) (*SearchRe
 	resultsCh := make(chan shardResult, len(shardIDs))
 	for _, sid := range shardIDs {
 		go func(shardID uint32) {
-			results, err := c.Searcher.SearchShard(ctx, shardID, req.Query, req.QueryVector, mergedFilters, req.TopK)
+			results, err := c.Searcher.SearchShard(ctx, shardID, req.Query, req.QueryVector, mergedFilters, topK)
 			resultsCh <- shardResult{shardID, results, err}
 		}(sid)
 	}
@@ -93,6 +113,12 @@ func (c *Coordinator) Search(ctx context.Context, req *SearchRequest) (*SearchRe
 		allResults = append(allResults, ShardResults{ShardID: sr.ShardID, Results: sr.Results})
 	}
 
+	// Sort shard slices by ShardID so pooled RRF tie-breaking is deterministic
+	// regardless of goroutine completion order.
+	sort.Slice(allResults, func(i, j int) bool {
+		return allResults[i].ShardID < allResults[j].ShardID
+	})
+
 	// Fail if ALL shards failed; partial results are acceptable
 	if len(allResults) == 0 && len(errors) > 0 {
 		return nil, fmt.Errorf("all %d shards failed: %v", len(shardIDs), errors)
@@ -100,7 +126,7 @@ func (c *Coordinator) Search(ctx context.Context, req *SearchRequest) (*SearchRe
 
 	// 5. Merge: global ranking across shards
 	return &SearchResponse{
-		Results:    MergeShards(allResults, req.TopK),
+		Results:    MergeShards(allResults, topK),
 		ShardCount: len(allResults),
 		Errors:     errors,
 		Partial:    len(errors) > 0,

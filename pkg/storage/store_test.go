@@ -157,3 +157,31 @@ func TestCachedStoreDelete(t *testing.T) {
 		t.Error("expected error after delete")
 	}
 }
+
+func TestFSStoreAndLocalCacheRejectPathTraversal(t *testing.T) {
+	dir := t.TempDir()
+	store, err := NewFSStore(filepath.Join(dir, "root"))
+	if err != nil {
+		t.Fatalf("NewFSStore: %v", err)
+	}
+	lc, err := NewLocalCache(store, filepath.Join(dir, "cache"), 1024)
+	if err != nil {
+		t.Fatalf("NewLocalCache: %v", err)
+	}
+	ctx := context.Background()
+
+	for _, bad := range []string{"../escape.bin", "../../etc/passwd", "/etc/passwd"} {
+		if err := store.Upload(ctx, bad, bytes.NewReader([]byte("x"))); err == nil {
+			t.Errorf("Upload should reject %q", bad)
+		}
+		if _, err := store.Download(ctx, bad); err == nil {
+			t.Errorf("Download should reject %q", bad)
+		}
+		if err := store.Delete(ctx, bad); err == nil {
+			t.Errorf("Delete should reject %q", bad)
+		}
+		if _, err := lc.Get(ctx, bad); err == nil {
+			t.Errorf("LocalCache.Get should reject %q", bad)
+		}
+	}
+}

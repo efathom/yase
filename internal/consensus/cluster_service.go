@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"strings"
 	"time"
 )
 
@@ -68,15 +69,19 @@ type joinRequest struct {
 // redirectIfNotLeader writes a 307 redirect to the leader's HTTP management
 // address when this node is not the leader. Returns true if a redirect was
 // written (caller should return immediately).
-func (cs *ClusterService) redirectIfNotLeader(w http.ResponseWriter) bool {
+func (cs *ClusterService) redirectIfNotLeader(w http.ResponseWriter, r *http.Request) bool {
 	if cs.raft.IsLeader() {
 		return false
 	}
 	leader := cs.raft.LeaderHTTPAddr()
 	if leader == "" {
-		leader = cs.raft.LeaderAddress()
+		writeJSONCS(w, http.StatusServiceUnavailable, map[string]string{"error": "no leader elected"})
+		return true
 	}
-	writeJSONCS(w, 307, map[string]string{"error": "not leader", "leader": leader})
+	if r != nil {
+		w.Header().Set("Location", strings.TrimRight(leader, "/")+r.URL.RequestURI())
+	}
+	writeJSONCS(w, http.StatusTemporaryRedirect, map[string]string{"error": "not leader", "leader": leader})
 	return true
 }
 
@@ -91,7 +96,7 @@ func (cs *ClusterService) handleJoin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if cs.redirectIfNotLeader(w) {
+	if cs.redirectIfNotLeader(w, r) {
 		return
 	}
 
@@ -134,34 +139,18 @@ func (cs *ClusterService) handleLeave(w http.ResponseWriter, r *http.Request) {
 		writeJSONCS(w, 400, map[string]string{"error": "invalid JSON"})
 		return
 	}
-
-	if cs.redirectIfNotLeader(w) {
+	if req.NodeID == "" {
+		writeJSONCS(w, 400, map[string]string{"error": "node_id required"})
 		return
 	}
 
-	// Snapshot shards hosted by the leaving node (deep-copied) before removal.
-	state := cs.raft.State()
-	type shardReplicas struct {
-		id       uint32
-		replicas []string
-	}
-	var affected []shardReplicas
-	state.mu.RLock()
-	for id, shard := range state.Shards {
-		for _, rep := range shard.Replicas {
-			if rep == req.NodeID {
-				affected = append(affected, shardReplicas{id: id, replicas: append([]string(nil), shard.Replicas...)})
-				break
-			}
-		}
-	}
-	state.mu.RUnlock()
-
-	if err := cs.raft.RemoveServer(req.NodeID, 10*time.Second); err != nil {
-		writeJSONCS(w, 500, map[string]string{"error": fmt.Sprintf("remove server: %v", err)})
+	if cs.redirectIfNotLeader(w, r) {
 		return
 	}
 
+	// Atomically mark node dead and prune it from shard replica lists in the FSM
+	// BEFORE removing it from Raft membership so removing the leader itself does
+	// not leave stale active/replica entries behind.
 	if err := cs.raft.Apply(&Command{
 		Type:       CmdRemoveNode,
 		RemoveNode: &RemoveNode{ID: req.NodeID},
@@ -171,24 +160,9 @@ func (cs *ClusterService) handleLeave(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Reassign shards the leaving node hosted: drop it from the replica list.
-	for _, shard := range affected {
-		var replicas []string
-		for _, rep := range shard.replicas {
-			if rep != req.NodeID {
-				replicas = append(replicas, rep)
-			}
-		}
-		if len(replicas) == 0 {
-			slog.Warn("cluster: shard has no remaining replicas after node leave", "shard_id", shard.id)
-			continue
-		}
-		if err := cs.raft.Apply(&Command{
-			Type:        CmdAssignShard,
-			AssignShard: &AssignShard{ShardID: shard.id, Replicas: replicas},
-		}, 5*time.Second); err != nil {
-			slog.Error("cluster: shard reassignment failed", "shard_id", shard.id, "error", err)
-		}
+	if err := cs.raft.RemoveServer(req.NodeID, 10*time.Second); err != nil {
+		writeJSONCS(w, 500, map[string]string{"error": fmt.Sprintf("remove server: %v", err)})
+		return
 	}
 
 	slog.Info("cluster: node removed", "node_id", req.NodeID)
@@ -291,8 +265,12 @@ func (cs *ClusterService) handleCreateAlias(w http.ResponseWriter, r *http.Reque
 		writeJSONCS(w, 400, map[string]string{"error": "invalid JSON"})
 		return
 	}
+	if req.Name == "" {
+		writeJSONCS(w, 400, map[string]string{"error": "alias name required"})
+		return
+	}
 
-	if cs.redirectIfNotLeader(w) {
+	if cs.redirectIfNotLeader(w, r) {
 		return
 	}
 
@@ -319,7 +297,7 @@ func (cs *ClusterService) handleDeleteAlias(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	if cs.redirectIfNotLeader(w) {
+	if cs.redirectIfNotLeader(w, r) {
 		return
 	}
 
@@ -348,7 +326,7 @@ func (cs *ClusterService) handleAssignShard(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	if cs.redirectIfNotLeader(w) {
+	if cs.redirectIfNotLeader(w, r) {
 		return
 	}
 
@@ -377,7 +355,7 @@ func (cs *ClusterService) handleAddReplica(w http.ResponseWriter, r *http.Reques
 		writeJSONCS(w, 400, map[string]string{"error": "shard_id and node_id required"})
 		return
 	}
-	if cs.redirectIfNotLeader(w) {
+	if cs.redirectIfNotLeader(w, r) {
 		return
 	}
 	if err := cs.raft.Apply(&Command{Type: CmdAddReplica, AddReplica: &AddReplica{ShardID: req.ShardID, NodeID: req.NodeID}}, 5*time.Second); err != nil {
@@ -390,12 +368,12 @@ func (cs *ClusterService) handleAddReplica(w http.ResponseWriter, r *http.Reques
 // ── Status ──
 
 func (cs *ClusterService) handleStatus(w http.ResponseWriter, _ *http.Request) {
-	state := cs.raft.State()
+	nodes, shards, version := cs.raft.State().Summary()
 	writeJSONCS(w, 200, map[string]any{
 		"leader":  cs.raft.IsLeader(),
-		"nodes":   state.NodeCount(),
-		"shards":  state.ShardCount(),
-		"version": state.Version,
+		"nodes":   nodes,
+		"shards":  shards,
+		"version": version,
 	})
 }
 
@@ -409,8 +387,16 @@ func FetchTopology(ctx context.Context, clusterHTTPAddr string) (*topologyRespon
 
 // FetchTopologyWithToken is FetchTopology presenting the cluster token.
 func FetchTopologyWithToken(ctx context.Context, clusterHTTPAddr, token string) (*topologyResponse, error) {
-	client := &http.Client{Timeout: 5 * time.Second}
-	req, err := http.NewRequestWithContext(ctx, "GET", clusterHTTPAddr+"/cluster/topology", nil)
+	return FetchTopologyWithClient(ctx, &http.Client{Timeout: 5 * time.Second}, clusterHTTPAddr, token)
+}
+
+// FetchTopologyWithClient fetches topology using the supplied HTTP client
+// (allowing TLS/mTLS transports configured with the cluster CA).
+func FetchTopologyWithClient(ctx context.Context, client *http.Client, clusterHTTPAddr, token string) (*topologyResponse, error) {
+	if client == nil {
+		client = &http.Client{Timeout: 5 * time.Second}
+	}
+	req, err := http.NewRequestWithContext(ctx, "GET", strings.TrimRight(clusterHTTPAddr, "/")+"/cluster/topology", nil)
 	if err != nil {
 		return nil, err
 	}

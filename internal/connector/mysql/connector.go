@@ -8,6 +8,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -148,9 +149,15 @@ func (c *Connector) Close() error {
 func (c *Connector) readTable(ctx context.Context, stream connector.ConfiguredStream, state *connector.SyncState, records chan<- connector.Record, errs chan<- error) {
 	table := stream.Name
 
+	// Enforce configured table allowlist when Tables is specified.
+	if len(c.config.Tables) > 0 && !slices.Contains(c.config.Tables, table) {
+		connector.SendError(ctx, errs, fmt.Errorf("table %q is not in configured allowlist", table))
+		return
+	}
+
 	// Validate all identifiers to prevent SQL injection
 	if err := connector.ValidateSQLIdentifier(table); err != nil {
-		errs <- err
+		connector.SendError(ctx, errs, err)
 		return
 	}
 	if err := connector.ValidateSQLIdentifier(c.config.IDColumn); err != nil {

@@ -198,12 +198,17 @@ func clientIP(r *http.Request, proxies []netip.Prefix) string {
 	if len(proxies) == 0 || !trusted(peer, proxies) {
 		return peer
 	}
-	hops := strings.Split(r.Header.Get("X-Forwarded-For"), ",")
+	hops := strings.Split(strings.Join(r.Header.Values("X-Forwarded-For"), ","), ",")
 	for i := len(hops) - 1; i >= 0; i-- {
 		h := strings.TrimSpace(hops[i])
 		if h == "" {
 			continue
 		}
+		addr, err := netip.ParseAddr(h)
+		if err != nil {
+			continue
+		}
+		h = addr.Unmap().String()
 		if !trusted(h, proxies) {
 			return h
 		}
@@ -223,17 +228,17 @@ type DeleteSearcher interface {
 // RegisterRoutes mounts all gateway endpoints on the given mux.
 func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	// Legacy search → _default collection (backward compat)
-	mux.HandleFunc("POST /search", h.handleSearch)
-	mux.HandleFunc("POST /v1/rag", h.handleRAG)
+	mux.Handle("POST /search", h.requireScope("search", http.HandlerFunc(h.handleSearch)))
+	mux.Handle("POST /v1/rag", h.requireScope("search", http.HandlerFunc(h.handleRAG)))
 	mux.Handle("DELETE /v1/documents", h.requireScope("delete", http.HandlerFunc(h.handleDelete)))
 	mux.Handle("DELETE /v1/documents/query", h.requireScope("delete", http.HandlerFunc(h.handleDeleteByQuery)))
-	mux.HandleFunc("GET /v1/suggest", h.handleSuggest)
+	mux.Handle("GET /v1/suggest", h.requireScope("search", http.HandlerFunc(h.handleSuggest)))
 	mux.HandleFunc("GET /health", h.handleHealth)
 	mux.HandleFunc("GET /ready", h.handleReady)
 
 	// Collection search endpoints
-	mux.HandleFunc("POST /v1/collections/search", h.handleCrossCollectionSearch)
-	mux.HandleFunc("POST /v1/collections/{id}/search", h.handleCollectionSearch)
+	mux.Handle("POST /v1/collections/search", h.requireScope("search", http.HandlerFunc(h.handleCrossCollectionSearch)))
+	mux.Handle("POST /v1/collections/{id}/search", h.requireScope("search", http.HandlerFunc(h.handleCollectionSearch)))
 }
 
 func clampTopK(topK int) int {
@@ -282,8 +287,12 @@ func (h *Handler) handleSearch(w http.ResponseWriter, r *http.Request) {
 
 	// Serve from the search cache when available (skips embed + search).
 	var scored []index.ScoredResult
+	var cacheGen uint64
 	if h.Cache != nil {
 		scored = h.Cache.Get(req.Query, filters, req.TopK)
+		if scored == nil {
+			cacheGen = h.Cache.Generation()
+		}
 	}
 
 	if scored == nil {
@@ -305,7 +314,7 @@ func (h *Handler) handleSearch(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if h.Cache != nil && scored != nil {
-			h.Cache.Put(req.Query, filters, req.TopK, scored)
+			h.Cache.PutIfGeneration(req.Query, filters, req.TopK, scored, cacheGen)
 		}
 	}
 
@@ -485,11 +494,15 @@ func (h *Handler) handleHealth(w http.ResponseWriter, _ *http.Request) {
 
 func (h *Handler) handleReady(w http.ResponseWriter, r *http.Request) {
 	// Readiness reflects "can serve requests": the embedder must be reachable.
-	// It intentionally does NOT require a non-empty index, so a freshly
-	// deployed cluster becomes Ready as soon as it can serve queries.
+	// Unwrap CachedEmbedder so readiness probes hit the live backend rather
+	// than returning a cached "ping" vector indefinitely after an outage.
 	readyCtx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
 	defer cancel()
-	_, err := h.Embedder.Embed(readyCtx, "ping")
+	probeEmb := h.Embedder
+	if ce, ok := probeEmb.(interface{ Unwrap() embedder.Embedder }); ok {
+		probeEmb = ce.Unwrap()
+	}
+	_, err := probeEmb.Embed(readyCtx, "ping")
 	if err != nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{
 			"status": "not_ready",

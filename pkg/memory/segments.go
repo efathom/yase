@@ -135,6 +135,9 @@ func (s *segments) get(offset uint64, length int, elemSize uint64) []byte {
 }
 
 func (s *segments) getFloat32(offset uint64, length int) []float32 {
+	if offset%4 != 0 {
+		panic(fmt.Sprintf("arena float32 read at unaligned offset %d", offset))
+	}
 	b := s.get(offset, length, 4)
 	if len(b) == 0 {
 		return nil
@@ -150,6 +153,11 @@ func (s *segments) closeWith(unmap func([]byte) error) (bool, error) {
 	if s.closed {
 		return false, ErrArenaClosed
 	}
+	return true, s.closeLocked(unmap)
+}
+
+// closeLocked marks the arena closed and unmaps every segment. Caller must hold s.mu.Lock().
+func (s *segments) closeLocked(unmap func([]byte) error) error {
 	s.closed = true
 	var errs []error
 	for _, seg := range *s.segs.Load() {
@@ -159,7 +167,7 @@ func (s *segments) closeWith(unmap func([]byte) error) (bool, error) {
 	}
 	empty := [][]byte{}
 	s.segs.Store(&empty)
-	return true, errors.Join(errs...)
+	return errors.Join(errs...)
 }
 
 func segmentSizeFor(capacity uint64) uint64 {

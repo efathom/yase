@@ -60,6 +60,18 @@ type Graph struct {
 
 // NewGraph creates an empty HNSW graph backed by the given off-heap arena.
 func NewGraph(arena memory.Arena, cfg Config) *Graph {
+	if cfg.M < 2 {
+		cfg.M = 16
+	}
+	if cfg.Mmax0 < cfg.M {
+		cfg.Mmax0 = cfg.M * 2
+	}
+	if cfg.EfConstruction <= 0 {
+		cfg.EfConstruction = 200
+	}
+	if cfg.EfSearch <= 0 {
+		cfg.EfSearch = 50
+	}
 	if cfg.DistFunc == nil {
 		cfg.DistFunc = vector.DistCosine
 	}
@@ -218,11 +230,43 @@ func (g *Graph) insertAt(id uint32, vec []float32, offset uint64) error {
 		}
 	}
 
-	// Phase 2: Insert with neighbors at layers min(level, maxLevel)..0
+	// Phase 2: Find neighbors at layers min(level, maxLevel)..0 and build the
+	// node's own outgoing edges BEFORE exposing incoming backlinks from
+	// neighbors. This ensures no concurrent searcher descending an upper layer
+	// can land on a newly linked node that has zero layer-0 outgoing edges.
 	topLayer := level
 	if topLayer > currentMaxLevel {
 		topLayer = currentMaxLevel
 	}
+
+	pruner := func(nodeID uint32, candidateIDs []uint32, max int) []uint32 {
+		candidates := make([]Candidate, len(candidateIDs))
+		nNode := g.getNode(nodeID)
+		if nNode == nil {
+			if len(candidateIDs) > max {
+				return candidateIDs[:max]
+			}
+			return candidateIDs
+		}
+		nVec := g.arena.GetFloat32(nNode.VectorOffset, g.cfg.VecDim)
+		for i, cid := range candidateIDs {
+			cn := g.getNode(cid)
+			if cn == nil {
+				candidates[i] = Candidate{ID: cid, Distance: math.MaxFloat32}
+				continue
+			}
+			cv := g.arena.GetFloat32(cn.VectorOffset, g.cfg.VecDim)
+			candidates[i] = Candidate{ID: cid, Distance: g.cfg.DistFunc(nVec, cv)}
+		}
+		pruned := SelectNeighborsHeuristic(nodeID, candidates, max, g.distBetween)
+		result := make([]uint32, len(pruned))
+		for i, p := range pruned {
+			result[i] = p.ID
+		}
+		return result
+	}
+
+	layerSelected := make([][]Candidate, topLayer+1)
 	for l := topLayer; l >= 0; l-- {
 		results := SearchLayer(currentEP, g.cfg.EfConstruction, l, g.getEdges, distFunc)
 
@@ -233,48 +277,37 @@ func (g *Graph) insertAt(id uint32, vec []float32, offset uint64) error {
 
 		// Select best neighbors using diversity heuristic
 		selected := SelectNeighborsHeuristic(id, results, maxEdges, g.distBetween)
+		layerSelected[l] = selected
 
-		pruner := func(nodeID uint32, candidateIDs []uint32, max int) []uint32 {
-			candidates := make([]Candidate, len(candidateIDs))
-			nNode := g.getNode(nodeID)
-			if nNode == nil {
-				return candidateIDs[:max]
-			}
-			nVec := g.arena.GetFloat32(nNode.VectorOffset, g.cfg.VecDim)
-			for i, cid := range candidateIDs {
-				cn := g.getNode(cid)
-				if cn == nil {
-					candidates[i] = Candidate{ID: cid, Distance: math.MaxFloat32}
-					continue
-				}
-				cv := g.arena.GetFloat32(cn.VectorOffset, g.cfg.VecDim)
-				candidates[i] = Candidate{ID: cid, Distance: g.cfg.DistFunc(nVec, cv)}
-			}
-			pruned := SelectNeighborsHeuristic(nodeID, candidates, max, g.distBetween)
-			result := make([]uint32, len(pruned))
-			for i, p := range pruned {
-				result[i] = p.ID
-			}
-			return result
-		}
-
-		// Build the node's own outgoing edges via CAS to avoid lost updates
-		// from concurrent backlink insertions targeting this node.
+		// Populate this node's own outgoing edges first.
 		for _, s := range selected {
-			node.addEdgeCAS(l, s.ID, maxEdges, pruner)
-		}
-
-		// Bidirectional linking: add edge from each neighbor back to new node
-		for _, s := range selected {
-			neighbor := g.getNode(s.ID)
-			if neighbor != nil && l <= neighbor.Level {
-				neighbor.addEdgeCAS(l, id, maxEdges, pruner)
+			if s.ID != id {
+				node.addEdgeCAS(l, s.ID, maxEdges, pruner)
 			}
 		}
 
 		// Use closest result as entry point for next layer down
 		if len(results) > 0 {
 			currentEP = results[0].ID
+		}
+	}
+
+	// Add bidirectional backlinks bottom-up (layer 0 → topLayer) so any
+	// searcher reaching this node via an upper layer already sees its
+	// lower-layer outgoing edges.
+	for l := 0; l <= topLayer; l++ {
+		maxEdges := g.cfg.M
+		if l == 0 {
+			maxEdges = g.cfg.Mmax0
+		}
+		for _, s := range layerSelected[l] {
+			if s.ID == id {
+				continue
+			}
+			neighbor := g.getNode(s.ID)
+			if neighbor != nil && l <= neighbor.Level {
+				neighbor.addEdgeCAS(l, id, maxEdges, pruner)
+			}
 		}
 	}
 
@@ -295,7 +328,17 @@ func (g *Graph) insertAt(id uint32, vec []float32, offset uint64) error {
 // search procedure: greedy descent through upper layers, then ef-bounded
 // search at layer 0.
 func (g *Graph) Search(queryVec []float32, k int, ef int) []Candidate {
+	if k <= 0 || len(queryVec) != g.cfg.VecDim {
+		return nil
+	}
+	if ef < k {
+		ef = k
+	}
+
+	g.mu.RLock()
 	ep := g.entryPoint.Load()
+	maxLvl := g.maxLevel
+	g.mu.RUnlock()
 	if ep == nil {
 		return nil
 	}
@@ -304,10 +347,6 @@ func (g *Graph) Search(queryVec []float32, k int, ef int) []Candidate {
 
 	// Greedy descent through upper layers
 	currentEP := ep.ID
-	g.mu.RLock()
-	maxLvl := g.maxLevel
-	g.mu.RUnlock()
-
 	for l := maxLvl; l > 0; l-- {
 		results := SearchLayer(currentEP, 1, l, g.getEdges, distFunc)
 		if len(results) > 0 {

@@ -52,7 +52,10 @@ func (hr *HashRing) AddNode(nodeID string) {
 	hr.nodeToVnodes[nodeID] = hashes
 
 	sort.Slice(hr.ring, func(i, j int) bool {
-		return hr.ring[i].Hash < hr.ring[j].Hash
+		if hr.ring[i].Hash != hr.ring[j].Hash {
+			return hr.ring[i].Hash < hr.ring[j].Hash
+		}
+		return hr.ring[i].NodeID < hr.ring[j].NodeID
 	})
 }
 

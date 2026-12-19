@@ -26,14 +26,18 @@ func HTTPMiddleware(auth Authenticator) func(http.Handler) http.Handler {
 
 			token := extractHTTPToken(r)
 			if token == "" {
-				http.Error(w, `{"error":"unauthorized: missing credentials"}`, http.StatusUnauthorized)
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = w.Write([]byte(`{"error":"unauthorized: missing credentials"}`))
 				return
 			}
 
 			ac, err := auth.Authenticate(r.Context(), token)
 			if err != nil {
 				slog.Warn("auth: authentication failed", "error", err)
-				http.Error(w, `{"error":"unauthorized: invalid credentials"}`, http.StatusUnauthorized)
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = w.Write([]byte(`{"error":"unauthorized: invalid credentials"}`))
 				return
 			}
 
@@ -50,7 +54,9 @@ func RequireScope(scope string) func(http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			ac := FromContext(r.Context())
 			if ac == nil || !ac.HasScope(scope) {
-				http.Error(w, `{"error":"forbidden: insufficient permissions"}`, http.StatusForbidden)
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = w.Write([]byte(`{"error":"forbidden: insufficient permissions"}`))
 				return
 			}
 			next.ServeHTTP(w, r)
@@ -77,6 +83,9 @@ func extractHTTPToken(r *http.Request) string {
 // Extracts token from "authorization" metadata.
 func UnaryServerInterceptor(auth Authenticator) grpc.UnaryServerInterceptor {
 	return func(ctx context.Context, req interface{}, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (interface{}, error) {
+		if strings.HasPrefix(info.FullMethod, "/grpc.health.v1.Health/") {
+			return handler(ctx, req)
+		}
 		token := extractGRPCToken(ctx)
 		if token == "" {
 			return nil, status.Error(codes.Unauthenticated, "missing credentials")
@@ -96,6 +105,9 @@ func UnaryServerInterceptor(auth Authenticator) grpc.UnaryServerInterceptor {
 // StreamServerInterceptor returns a gRPC stream interceptor for authentication.
 func StreamServerInterceptor(auth Authenticator) grpc.StreamServerInterceptor {
 	return func(srv interface{}, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+		if strings.HasPrefix(info.FullMethod, "/grpc.health.v1.Health/") {
+			return handler(srv, ss)
+		}
 		token := extractGRPCToken(ss.Context())
 		if token == "" {
 			return status.Error(codes.Unauthenticated, "missing credentials")

@@ -208,59 +208,84 @@ func tagResults(results []index.ScoredResult, collectionID string) []SearchResul
 // its own collection), with the collection-local fused score breaking ties.
 func crossCollectionRRF(results []SearchResult, topK int) []SearchResult {
 	const k = 60.0
+	work := make([]SearchResult, len(results))
+	copy(work, results)
+
 	byCol := make(map[string][]int)
-	for i, r := range results {
+	for i, r := range work {
 		byCol[r.CollectionID] = append(byCol[r.CollectionID], i)
 	}
-	local := make([]float64, len(results))
+	local := make([]float64, len(work))
 	for _, idx := range byCol {
-		sort.SliceStable(idx, func(a, b int) bool { return results[idx[a]].FusedScore > results[idx[b]].FusedScore })
+		sort.SliceStable(idx, func(a, b int) bool { return work[idx[a]].FusedScore > work[idx[b]].FusedScore })
 		for rank, i := range idx {
-			local[i] = results[i].FusedScore
-			results[i].FusedScore = 1.0 / (k + float64(rank+1))
+			local[i] = work[i].FusedScore
+			work[i].FusedScore = 1.0 / (k + float64(rank+1))
 		}
 	}
-	order := make([]int, len(results))
+	order := make([]int, len(work))
 	for i := range order {
 		order[i] = i
 	}
 	sort.SliceStable(order, func(a, b int) bool {
-		ra, rb := results[order[a]].FusedScore, results[order[b]].FusedScore
+		ia, ib := order[a], order[b]
+		ra, rb := work[ia].FusedScore, work[ib].FusedScore
 		if ra != rb {
 			return ra > rb
 		}
-		return local[order[a]] > local[order[b]]
+		if local[ia] != local[ib] {
+			return local[ia] > local[ib]
+		}
+		if work[ia].CollectionID != work[ib].CollectionID {
+			return work[ia].CollectionID < work[ib].CollectionID
+		}
+		return work[ia].ID < work[ib].ID
 	})
-	if len(order) > topK {
+	if topK > 0 && len(order) > topK {
 		order = order[:topK]
 	}
 	out := make([]SearchResult, len(order))
 	for i, j := range order {
-		out[i] = results[j]
+		out[i] = work[j]
 	}
 	return out
 }
 
-// NewQueryEmbedder returns a QueryEmbedder that embeds query once per
-// distinct embedder. If given is non-empty it is used for every collection
-// whose embedder produces vectors of that length.
+// NewQueryEmbedder returns a QueryEmbedder that embeds query concurrently
+// across distinct embedders while deduplicating in-flight calls for the same
+// embedder without holding a mutex across network I/O.
+// If given is non-empty it is used for every collection whose embedder produces
+// vectors of that length.
 func NewQueryEmbedder(query string, given []float32) QueryEmbedder {
+	type flight struct {
+		done chan struct{}
+		vec  []float32
+		err  error
+	}
 	var mu sync.Mutex
-	cache := make(map[embedder.Embedder][]float32)
-	return func(ctx context.Context, _ string, emb embedder.Embedder) ([]float32, error) {
+	flights := make(map[string]*flight)
+	return func(ctx context.Context, collectionID string, emb embedder.Embedder) ([]float32, error) {
 		if len(given) > 0 && (emb.Dimension() == 0 || emb.Dimension() == len(given)) {
 			return given, nil
 		}
+		// Pointer-safe string key (never panics on unhashable concrete embedders).
+		key := fmt.Sprintf("%T:%p:%s", emb, emb, collectionID)
 		mu.Lock()
-		defer mu.Unlock()
-		if v, ok := cache[emb]; ok {
-			return v, nil
+		if f, ok := flights[key]; ok {
+			mu.Unlock()
+			select {
+			case <-f.done:
+				return f.vec, f.err
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
 		}
-		v, err := emb.Embed(ctx, query)
-		if err != nil {
-			return nil, err
-		}
-		cache[emb] = v
-		return v, nil
+		f := &flight{done: make(chan struct{})}
+		flights[key] = f
+		mu.Unlock()
+
+		f.vec, f.err = emb.Embed(ctx, query)
+		close(f.done)
+		return f.vec, f.err
 	}
 }

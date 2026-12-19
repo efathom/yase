@@ -24,14 +24,16 @@ type ChainOptions struct {
 // Chain wraps the gateway mux in the standard middleware stack, returning the
 // handler to serve.
 //
-// Request order is load shed → auth → rate limit → body limit → recover → mux.
+// Request order is recover → load shed → auth → rate limit → body limit → mux.
+// Recover sits outermost so panics in any middleware layer become 500s rather
+// than crashing the connection handler.
 // The rate limiter reads the tenant from the auth context, so it must run
 // after the authenticator: reversing the two silently buckets every request
 // under one key and collapses per-tenant limits into a single global budget.
 // Because each wrap puts a layer *outside* the previous one, the code below
 // applies them in reverse of the request order.
 func Chain(mux http.Handler, opts ChainOptions) http.Handler {
-	root := Recover(mux)
+	root := mux
 
 	if opts.BodyLimit > 0 {
 		root = BodyLimit(opts.BodyLimit)(root)
@@ -54,5 +56,5 @@ func Chain(mux http.Handler, opts ChainOptions) http.Handler {
 		root = opts.LoadShedder.HTTPMiddleware(root)
 	}
 
-	return root
+	return Recover(root)
 }

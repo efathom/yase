@@ -207,6 +207,9 @@ func main() {
 	}
 
 	// ── Cluster management HTTP (loopback unless a join token is configured) ──
+	if cfg.Cluster.HTTPAddr == "" {
+		cfg.Cluster.HTTPAddr = "127.0.0.1:7080"
+	}
 	clusterSvc := consensus.NewClusterService(raftNode).SetToken(cfg.Cluster.JoinToken)
 	clusterMux := http.NewServeMux()
 	clusterSvc.RegisterRoutes(clusterMux)
@@ -249,7 +252,23 @@ func main() {
 	}
 	httpAddr := fmt.Sprintf("%s://%s", scheme, net.JoinHostPort(advertiseHost, httpPort))
 	shardAddr := net.JoinHostPort(advertiseHost, fmt.Sprint(cfg.Cluster.ShardPort))
-	mgmt := &clusterClient{token: cfg.Cluster.JoinToken}
+	mgmtHTTP := &http.Client{Timeout: 15 * time.Second}
+	if cfg.TLS.Enabled {
+		clientTLS, err := auth.LoadClientTLSConfig(auth.TLSConfig{
+			Enabled:  true,
+			CertPath: cfg.TLS.CertPath,
+			KeyPath:  cfg.TLS.KeyPath,
+			CAPath:   cfg.TLS.CAPath,
+		})
+		if err != nil {
+			slog.Error("load cluster client TLS", "error", err)
+			os.Exit(1)
+		}
+		tr := http.DefaultTransport.(*http.Transport).Clone()
+		tr.TLSClientConfig = clientTLS
+		mgmtHTTP.Transport = tr
+	}
+	mgmt := &clusterClient{token: cfg.Cluster.JoinToken, hc: mgmtHTTP}
 
 	if cfg.Cluster.JoinAddr != "" && !cfg.Cluster.Bootstrap {
 		if err := mgmt.post(cfg.Cluster.JoinAddr+"/cluster/join", map[string]any{
@@ -268,21 +287,31 @@ func main() {
 	}
 	if cfg.Cluster.Bootstrap {
 		waitForLeader(raftNode, 10*time.Second)
-		_ = raftNode.Apply(&consensus.Command{
+		if err := raftNode.Apply(&consensus.Command{
 			Type:         consensus.CmdRegisterNode,
 			RegisterNode: &consensus.RegisterNode{ID: cfg.Cluster.NodeID, Address: shardAddr, HTTPAddr: httpAddr},
-		}, 5*time.Second)
-		_ = raftNode.Apply(&consensus.Command{
+		}, 5*time.Second); err != nil {
+			slog.Error("bootstrap register node failed", "error", err)
+			os.Exit(1)
+		}
+		if err := raftNode.Apply(&consensus.Command{
 			Type:       consensus.CmdAddReplica,
 			AddReplica: &consensus.AddReplica{ShardID: sid, NodeID: cfg.Cluster.NodeID},
-		}, 5*time.Second)
+		}, 5*time.Second); err != nil {
+			slog.Error("bootstrap add replica failed", "error", err)
+			os.Exit(1)
+		}
 	}
 
+	probeEmb := emb
+	if ce, ok := probeEmb.(interface{ Unwrap() embedder.Embedder }); ok {
+		probeEmb = ce.Unwrap()
+	}
 	health := app.ServeHealth(cfg.Server.HealthPort, func(ctx context.Context) error {
 		if raftNode.LeaderAddress() == "" {
 			return fmt.Errorf("no raft leader")
 		}
-		_, err := emb.Embed(ctx, "ping")
+		_, err := probeEmb.Embed(ctx, "ping")
 		return err
 	})
 
@@ -366,6 +395,7 @@ func gracefulStop(srv *grpc.Server) {
 // clusterClient calls other nodes' management APIs with the cluster token.
 type clusterClient struct {
 	token string
+	hc    *http.Client
 }
 
 func (c *clusterClient) post(url string, body any) error {
@@ -381,7 +411,10 @@ func (c *clusterClient) post(url string, body any) error {
 	if c.token != "" {
 		req.Header.Set(consensus.TokenHeader, c.token)
 	}
-	hc := &http.Client{Timeout: 15 * time.Second}
+	hc := c.hc
+	if hc == nil {
+		hc = &http.Client{Timeout: 15 * time.Second}
+	}
 	resp, err := hc.Do(req)
 	if err != nil {
 		return fmt.Errorf("POST %s: %w", url, err)

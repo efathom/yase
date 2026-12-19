@@ -48,7 +48,11 @@ func (f *DomainFilter) IsAllowed(rawURL string) bool {
 	if err != nil {
 		return false
 	}
-	host := parsed.Hostname()
+	scheme := strings.ToLower(parsed.Scheme)
+	if scheme != "" && scheme != "http" && scheme != "https" {
+		return false
+	}
+	host := strings.TrimSuffix(strings.ToLower(parsed.Hostname()), ".")
 
 	f.mu.RLock()
 	defer f.mu.RUnlock()
@@ -241,6 +245,10 @@ func (ms *MasterScheduler) EnqueuedCount() int64 {
 
 // HeartbeatHandler is an HTTP endpoint for workers to report liveness.
 func (ms *MasterScheduler) HeartbeatHandler(w http.ResponseWriter, r *http.Request) {
+	if !ms.authorized(r) {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
 	workerID := r.URL.Query().Get("worker_id")
 	if workerID == "" {
 		http.Error(w, "missing worker_id", http.StatusBadRequest)
@@ -351,6 +359,10 @@ func (ms *MasterScheduler) ProcessDiscoveredLinks(ctx context.Context, newLinks 
 // AssignHandler is an HTTP endpoint workers poll to receive URLs from the frontier.
 // Returns a JSON array of up to 10 URLs, or an empty array if none available.
 func (ms *MasterScheduler) AssignHandler(w http.ResponseWriter, r *http.Request) {
+	if !ms.authorized(r) {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
 	workerID := r.URL.Query().Get("worker_id")
 	if workerID == "" {
 		http.Error(w, "missing worker_id", http.StatusBadRequest)
@@ -371,6 +383,23 @@ func (ms *MasterScheduler) AssignHandler(w http.ResponseWriter, r *http.Request)
 done:
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(urls)
+}
+
+// AckHandler lets workers acknowledge completed URLs so AssignedURLs does not
+// grow without bound and completed URLs are not re-queued on heartbeat hiccups.
+func (ms *MasterScheduler) AckHandler(w http.ResponseWriter, r *http.Request) {
+	if !ms.authorized(r) {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	workerID := r.URL.Query().Get("worker_id")
+	targetURL := r.URL.Query().Get("url")
+	if workerID == "" || targetURL == "" {
+		http.Error(w, "missing worker_id or url", http.StatusBadRequest)
+		return
+	}
+	ms.AckURL(workerID, targetURL)
+	w.WriteHeader(http.StatusOK)
 }
 
 // SeedHandler accepts POST requests with a JSON array of seed URLs,

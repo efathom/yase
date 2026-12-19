@@ -70,29 +70,27 @@ func (sm *ShardManager) ResolveAlias(name string) ([]uint32, map[string]string, 
 	return alias.ShardIDs, alias.Filters, nil
 }
 
-// SwapAlias atomically redirects an alias to new shards via Raft.
+// SwapAlias atomically redirects an alias to new shards via Raft while
+// preserving any existing embedded security/tenant filters on that alias.
 func (sm *ShardManager) SwapAlias(ctx context.Context, name string, newShardIDs []uint32) error {
+	var existingFilters map[string]string
+	if alias, ok := sm.raft.State().GetAlias(name); ok {
+		existingFilters = alias.Filters
+	}
 	cmd := &consensus.Command{
 		Type: consensus.CmdUpdateAlias,
 		UpdateAlias: &consensus.UpdateAlias{
 			Name:     name,
 			ShardIDs: newShardIDs,
+			Filters:  existingFilters,
 		},
 	}
 	return sm.raft.Apply(cmd, 5*time.Second)
 }
 
-// RegisterShard records a shard as locally hosted on this node and
-// submits the assignment to Raft for cluster-wide visibility.
+// RegisterShard submits the shard assignment to Raft for cluster-wide
+// visibility and records it locally only once Raft accepts the update.
 func (sm *ShardManager) RegisterShard(ctx context.Context, shardID uint32, replicas []string) error {
-	sm.mu.Lock()
-	sm.localShards[shardID] = &ShardInfo{
-		ID:       shardID,
-		Replicas: replicas,
-		State:    ShardReady,
-	}
-	sm.mu.Unlock()
-
 	cmd := &consensus.Command{
 		Type: consensus.CmdAssignShard,
 		AssignShard: &consensus.AssignShard{
@@ -100,7 +98,18 @@ func (sm *ShardManager) RegisterShard(ctx context.Context, shardID uint32, repli
 			Replicas: replicas,
 		},
 	}
-	return sm.raft.Apply(cmd, 5*time.Second)
+	if err := sm.raft.Apply(cmd, 5*time.Second); err != nil {
+		return err
+	}
+
+	sm.mu.Lock()
+	sm.localShards[shardID] = &ShardInfo{
+		ID:       shardID,
+		Replicas: append([]string(nil), replicas...),
+		State:    ShardReady,
+	}
+	sm.mu.Unlock()
+	return nil
 }
 
 // GetLocalShard returns a locally hosted shard by ID.
@@ -112,6 +121,7 @@ func (sm *ShardManager) GetLocalShard(id uint32) (*ShardInfo, bool) {
 		return nil, false
 	}
 	cp := *s
+	cp.Replicas = append([]string(nil), s.Replicas...)
 	return &cp, true
 }
 

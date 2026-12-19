@@ -1,6 +1,9 @@
 package hnsw
 
-import "container/heap"
+import (
+	"container/heap"
+	"math"
+)
 
 // Candidate represents a node with its distance to the query vector.
 type Candidate struct {
@@ -40,10 +43,16 @@ func (h *maxHeap) Pop() any {
 // It performs a greedy best-first search at a single layer, returning up to ef
 // nearest candidates. distFunc computes the distance from the query to a node ID.
 func SearchLayer(entryPointID uint32, ef int, layer int, getEdges func(id uint32, layer int) []uint32, distFunc func(id uint32) float32) []Candidate {
+	if ef <= 0 {
+		return nil
+	}
 	visited := getVisited()
 	defer putVisited(visited)
 
 	epDist := distFunc(entryPointID)
+	if math.IsNaN(float64(epDist)) {
+		epDist = math.MaxFloat32
+	}
 	visited[entryPointID] = struct{}{}
 
 	candidates := &minHeap{{ID: entryPointID, Distance: epDist}}
@@ -68,6 +77,9 @@ func SearchLayer(entryPointID uint32, ef int, layer int, getEdges func(id uint32
 			visited[neighborID] = struct{}{}
 
 			dist := distFunc(neighborID)
+			if math.IsNaN(float64(dist)) {
+				dist = math.MaxFloat32
+			}
 			furthest = (*results)[0]
 
 			if dist < furthest.Distance || results.Len() < ef {

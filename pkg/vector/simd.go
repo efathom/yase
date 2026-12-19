@@ -5,7 +5,12 @@ import "math"
 // DotProductUnrolled computes the dot product with 8-way loop unrolling.
 // The Go compiler can vectorize the inner loop on supported architectures.
 func DotProductUnrolled(a, b []float32) float32 {
-	n := len(a)
+	n := min(len(a), len(b))
+	if n == 0 {
+		return 0
+	}
+	_ = a[n-1]
+	_ = b[n-1]
 	var s0, s1, s2, s3, s4, s5, s6, s7 float32
 
 	i := 0
@@ -29,7 +34,12 @@ func DotProductUnrolled(a, b []float32) float32 {
 // L2SquaredUnrolled computes the squared L2 (Euclidean) distance with
 // 8-way loop unrolling. Useful as an alternative distance metric.
 func L2SquaredUnrolled(a, b []float32) float32 {
-	n := len(a)
+	n := min(len(a), len(b))
+	if n == 0 {
+		return 0
+	}
+	_ = a[n-1]
+	_ = b[n-1]
 	var s0, s1, s2, s3, s4, s5, s6, s7 float32
 
 	i := 0
@@ -81,7 +91,12 @@ func CosineDistanceFast(a, b []float32) float32 {
 // vectors (better cache locality for large dimensions). Accumulates dot, normA,
 // normB simultaneously with 4-way unrolling.
 func CosineSimilaritySinglePass(a, b []float32) float32 {
-	n := len(a)
+	n := min(len(a), len(b))
+	if n == 0 {
+		return 0
+	}
+	_ = a[n-1]
+	_ = b[n-1]
 	var dot0, dot1, dot2, dot3 float32
 	var na0, na1, na2, na3 float32
 	var nb0, nb1, nb2, nb3 float32

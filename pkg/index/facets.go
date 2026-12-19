@@ -14,7 +14,7 @@ type FacetResult struct {
 
 // ComputeFacets scans search results and aggregates counts for the requested
 // metadata fields. Uses the Bluge stored field values from matching documents.
-func (b *BlugeStore) ComputeFacets(ctx context.Context, textQuery string, filters map[string]string, facetFields []string, maxResults int) ([]FacetResult, error) {
+func (b *BlugeStore) ComputeFacets(ctx context.Context, textQ string, filters map[string]string, facetFields []string, maxResults int) ([]FacetResult, error) {
 	if len(facetFields) == 0 {
 		return nil, nil
 	}
@@ -25,25 +25,14 @@ func (b *BlugeStore) ComputeFacets(ctx context.Context, textQuery string, filter
 	}
 	defer reader.Close()
 
-	// Build query (same as SearchWithScores)
-	bq := bluge.NewBooleanQuery()
-	hasClause := false
-	for k, v := range filters {
-		bq.AddMust(bluge.NewTermQuery(v).SetField(k))
-		hasClause = true
-	}
-	if textQuery != "" {
-		bq.AddShould(bluge.NewMatchQuery(textQuery).SetField("content"))
-		hasClause = true
-	}
-	if !hasClause {
-		bq.AddMust(bluge.NewMatchAllQuery())
-	}
+	// Build query (same as SearchWithScores: textQuery uses AddMust for both
+	// filters and text query so filters do not make the text query optional).
+	q := textQuery(textQ, filters)
 
 	if maxResults <= 0 {
 		maxResults = 10000
 	}
-	req := bluge.NewTopNSearch(maxResults, bq)
+	req := bluge.NewTopNSearch(maxResults, q)
 	dmi, err := reader.Search(ctx, req)
 	if err != nil {
 		return nil, err
@@ -59,7 +48,7 @@ func (b *BlugeStore) ComputeFacets(ctx context.Context, textQuery string, filter
 
 	match, err := dmi.Next()
 	for err == nil && match != nil {
-		_ = match.VisitStoredFields(func(field string, value []byte) bool {
+		if verr := match.VisitStoredFields(func(field string, value []byte) bool {
 			if facetSet[field] {
 				val := string(value)
 				if val != "" {
@@ -67,8 +56,13 @@ func (b *BlugeStore) ComputeFacets(ctx context.Context, textQuery string, filter
 				}
 			}
 			return true
-		})
+		}); verr != nil {
+			return nil, verr
+		}
 		match, err = dmi.Next()
+	}
+	if err != nil {
+		return nil, err
 	}
 
 	// Build results

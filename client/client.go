@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 )
 
@@ -22,7 +23,7 @@ type Client struct {
 // New creates a YASE client.
 func New(baseURL, apiKey string) *Client {
 	return &Client{
-		baseURL: baseURL,
+		baseURL: strings.TrimRight(baseURL, "/"),
 		apiKey:  apiKey,
 		httpClient: &http.Client{
 			Timeout: 30 * time.Second,
@@ -137,7 +138,10 @@ func (c *Client) Health(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	resp.Body.Close()
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		resp.Body.Close()
+	}()
 	if resp.StatusCode != 200 {
 		return fmt.Errorf("health check failed: HTTP %d", resp.StatusCode)
 	}
@@ -166,12 +170,15 @@ func (c *Client) doJSON(ctx context.Context, method, path string, body, result i
 	defer resp.Body.Close()
 
 	const maxResponseSize = 10 * 1024 * 1024 // 10 MB
-	respBody, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseSize))
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseSize+1))
 	if err != nil {
 		return fmt.Errorf("read response: %w", err)
 	}
+	if len(respBody) > maxResponseSize {
+		return fmt.Errorf("response body exceeds maximum size (%d bytes)", maxResponseSize)
+	}
 
-	if resp.StatusCode >= 400 {
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("HTTP %d: %s", resp.StatusCode, string(respBody))
 	}
 

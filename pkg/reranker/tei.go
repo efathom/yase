@@ -9,6 +9,8 @@ import (
 	"math"
 	"math/rand"
 	"net/http"
+	"sort"
+	"strings"
 	"time"
 )
 
@@ -30,7 +32,7 @@ func WithTEIHTTPClient(c *http.Client) TEIOption {
 // NewTEIReranker creates a reranker that calls TEI's /rerank endpoint.
 func NewTEIReranker(baseURL, model string, opts ...TEIOption) *TEIReranker {
 	r := &TEIReranker{
-		baseURL: baseURL,
+		baseURL: strings.TrimRight(baseURL, "/"),
 		model:   model,
 		httpClient: &http.Client{
 			Timeout: 10 * time.Second,
@@ -91,15 +93,22 @@ func (r *TEIReranker) Rerank(ctx context.Context, query string, texts []string) 
 
 		resp, err := r.httpClient.Do(req)
 		if err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			lastErr = err
 			continue
 		}
 
-		respBody, err := io.ReadAll(resp.Body)
+		const maxRerankRespBytes = 16 << 20 // 16 MiB cap
+		respBody, err := io.ReadAll(io.LimitReader(resp.Body, maxRerankRespBytes+1))
 		resp.Body.Close()
 		if err != nil {
 			lastErr = fmt.Errorf("read body: %w", err)
 			continue
+		}
+		if len(respBody) > maxRerankRespBytes {
+			return nil, fmt.Errorf("rerank response exceeded %d bytes", maxRerankRespBytes)
 		}
 
 		if resp.StatusCode == 429 || resp.StatusCode >= 500 {
@@ -134,6 +143,9 @@ func (r *TEIReranker) Rerank(ctx context.Context, query string, texts []string) 
 			seen[item.Index] = true
 			results[i] = RerankResult{Index: item.Index, Score: item.Score}
 		}
+		sort.Slice(results, func(i, j int) bool {
+			return results[i].Score > results[j].Score
+		})
 		return results, nil
 	}
 	return nil, fmt.Errorf("exhausted retries: %w", lastErr)

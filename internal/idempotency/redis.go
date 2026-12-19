@@ -2,9 +2,11 @@ package idempotency
 
 import (
 	"context"
+	"log/slog"
 	"strings"
 	"time"
 
+	"github.com/efathom/yase/pkg/auth"
 	"github.com/redis/go-redis/v9"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
@@ -24,16 +26,23 @@ func NewManager(rdb *redis.Client) *Manager {
 
 // CheckAndLock extracts the x-idempotency-key from gRPC incoming metadata
 // and attempts to acquire a SETNX lock with a 24-hour TTL.
-// It returns the lock key (empty when no key was provided), whether the
-// request is a duplicate (lock already held), and any error.
+// Keys are scoped by tenant ID when authenticated to prevent cross-tenant collisions.
 func (m *Manager) CheckAndLock(ctx context.Context) (key string, dup bool, err error) {
 	md, ok := metadata.FromIncomingContext(ctx)
-	if !ok || len(md.Get("x-idempotency-key")) == 0 {
-		// No idempotency key — treat as new (non-idempotent request)
+	if !ok {
+		return "", false, nil
+	}
+	vals := md.Get("x-idempotency-key")
+	if len(vals) == 0 || strings.TrimSpace(vals[0]) == "" {
 		return "", false, nil
 	}
 
-	key = "idemp:lock:" + md.Get("x-idempotency-key")[0]
+	rawKey := strings.TrimSpace(vals[0])
+	if ac := auth.FromContext(ctx); ac != nil && ac.TenantID != "" {
+		key = "idemp:lock:" + ac.TenantID + ":" + rawKey
+	} else {
+		key = "idemp:lock:" + rawKey
+	}
 
 	acquired, err := m.rdb.SetNX(ctx, key, "PROCESSING", 24*time.Hour).Result()
 	if err != nil {
@@ -49,7 +58,11 @@ func (m *Manager) Complete(ctx context.Context, key, result string) {
 	if key == "" {
 		return
 	}
-	m.rdb.Set(ctx, key, "DONE:"+result, redis.KeepTTL)
+	opCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if err := m.rdb.Set(opCtx, key, "DONE:"+result, redis.KeepTTL).Err(); err != nil {
+		slog.Warn("idempotency: failed to mark complete", "key", key, "error", err)
+	}
 }
 
 // GetResult returns the cached completion result for a key, or "" if the key
@@ -72,10 +85,15 @@ func (m *Manager) GetResult(ctx context.Context, key string) (string, error) {
 }
 
 // Release removes an idempotency lock so the client can safely retry after a
-// partial/failed submission.
+// partial/failed submission. Detaches from caller cancellation so an expired
+// request context cannot leave the key locked for 24h.
 func (m *Manager) Release(ctx context.Context, key string) {
 	if key == "" {
 		return
 	}
-	m.rdb.Del(ctx, key)
+	opCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if err := m.rdb.Del(opCtx, key).Err(); err != nil {
+		slog.Warn("idempotency: failed to release lock", "key", key, "error", err)
+	}
 }

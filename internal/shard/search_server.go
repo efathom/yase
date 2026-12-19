@@ -2,12 +2,14 @@ package shard
 
 import (
 	"context"
-	"fmt"
+	"errors"
 	"sync"
 
 	"github.com/efathom/yase/pkg/auth"
 	"github.com/efathom/yase/pkg/index"
 	ingestionv1 "github.com/efathom/yase/proto/v1"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // SearchServer implements the ShardSearchService gRPC interface.
@@ -57,19 +59,33 @@ func (s *SearchServer) SearchShard(ctx context.Context, req *ingestionv1.ShardSe
 	s.mu.RUnlock()
 
 	if !ok {
-		return nil, fmt.Errorf("shard %d not hosted on this node", req.ShardId)
+		return nil, status.Errorf(codes.NotFound, "shard %d not hosted on this node", req.ShardId)
 	}
 
+	const maxShardTopK = 1000
 	topK := int(req.TopK)
 	if topK <= 0 {
 		topK = 10
+	} else if topK > maxShardTopK {
+		topK = maxShardTopK
 	}
 
 	filters := auth.InjectTenantFilter(auth.FromContext(ctx), req.Filters)
 
 	scored, err := engine.HybridSearch(ctx, req.Query, req.QueryVector, filters, topK)
 	if err != nil {
-		return nil, fmt.Errorf("shard %d search: %w", req.ShardId, err)
+		switch {
+		case errors.Is(err, index.ErrDimensionMismatch):
+			return nil, status.Errorf(codes.InvalidArgument, "shard %d: %v", req.ShardId, err)
+		case errors.Is(err, index.ErrEngineClosed):
+			return nil, status.Errorf(codes.Unavailable, "shard %d: %v", req.ShardId, err)
+		case errors.Is(err, context.DeadlineExceeded):
+			return nil, status.Errorf(codes.DeadlineExceeded, "shard %d: %v", req.ShardId, err)
+		case errors.Is(err, context.Canceled):
+			return nil, status.Errorf(codes.Canceled, "shard %d: %v", req.ShardId, err)
+		default:
+			return nil, status.Errorf(codes.Internal, "shard %d search: %v", req.ShardId, err)
+		}
 	}
 
 	results := make([]*ingestionv1.ScoredResult, len(scored))

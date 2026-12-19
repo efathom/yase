@@ -202,11 +202,17 @@ func (w *WorkerNode) processJob(ctx context.Context, targetURL string) {
 	metrics.CrawlerURLsFetched.WithLabelValues("GET", statusStr, domain).Inc()
 
 	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		return
 	}
 
-	bodyBytes, err := io.ReadAll(resp.Body)
+	const maxCrawlBodyBytes = 10 << 20 // 10 MiB cap to prevent OOM
+	bodyBytes, err := io.ReadAll(io.LimitReader(resp.Body, maxCrawlBodyBytes+1))
 	if err != nil {
+		return
+	}
+	if len(bodyBytes) > maxCrawlBodyBytes {
+		slog.Warn("worker: skipping oversized response", "url", targetURL, "max_bytes", maxCrawlBodyBytes)
 		return
 	}
 

@@ -3,6 +3,7 @@ package embedder
 import (
 	"container/list"
 	"context"
+	"fmt"
 	"hash/fnv"
 	"sync"
 
@@ -73,10 +74,10 @@ func (c *CachedEmbedder) Embed(ctx context.Context, text string) ([]float32, err
 			return copyVec(entry.vec), nil
 		}
 	}
-	c.put(key, text, vec)
+	c.put(key, text, copyVec(vec))
 	c.mu.Unlock()
 	metrics.EmbedderCacheMisses.Inc()
-	return vec, nil
+	return copyVec(vec), nil
 }
 
 // copyVec returns a shallow copy so callers cannot mutate the cached vector.
@@ -118,15 +119,24 @@ func (c *CachedEmbedder) EmbedBatch(ctx context.Context, texts []string) ([][]fl
 	if err != nil {
 		return nil, err
 	}
+	if len(vecs) != len(missTexts) {
+		return nil, fmt.Errorf("cached embedder: inner returned %d vectors for %d texts", len(vecs), len(missTexts))
+	}
 
 	c.mu.Lock()
 	for j, idx := range missIndices {
-		result[idx] = vecs[j]
-		c.put(missKeys[j], missTexts[j], vecs[j])
+		c.put(missKeys[j], missTexts[j], copyVec(vecs[j]))
+		result[idx] = copyVec(vecs[j])
 	}
 	c.mu.Unlock()
 
 	return result, nil
+}
+
+// Unwrap returns the underlying uncached Embedder (used by readiness probes
+// so health checks verify the live backend instead of returning a cached "ping").
+func (c *CachedEmbedder) Unwrap() Embedder {
+	return c.inner
 }
 
 // Dimension returns the inner embedder's dimension.
