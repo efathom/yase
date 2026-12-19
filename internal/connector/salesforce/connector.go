@@ -173,9 +173,9 @@ func (c *Connector) readObject(ctx context.Context, stream connector.ConfiguredS
 		}
 	}
 
-	// Additional filter — validated at config parse time, not user-controlled at runtime
+	// Additional filter — parenthesized so OR clauses cannot bypass SystemModstamp.
 	if c.config.SOQLFilter != "" {
-		whereParts = append(whereParts, c.config.SOQLFilter)
+		whereParts = append(whereParts, "("+c.config.SOQLFilter+")")
 	}
 
 	if len(whereParts) > 0 {
@@ -247,10 +247,10 @@ func (c *Connector) readObject(ctx context.Context, stream connector.ConfiguredS
 		}
 	}
 
-	// Save cursor (normalized to RFC3339 for stable round-tripping).
+	// Save cursor with full sub-second precision for stable round-tripping.
 	if latestModstamp != "" {
 		if t, err := parseSalesforceTime(latestModstamp); err == nil {
-			latestModstamp = t.UTC().Format(time.RFC3339)
+			latestModstamp = t.UTC().Format(time.RFC3339Nano)
 		}
 		cursorJSON, _ := json.Marshal(map[string]string{"last_modstamp": latestModstamp})
 		state.SetStreamState(stream.Name, cursorJSON)
@@ -265,7 +265,6 @@ func parseSalesforceTime(s string) (time.Time, error) {
 		time.RFC3339Nano,
 		"2006-01-02T15:04:05.000-0700",
 		"2006-01-02T15:04:05.000Z0700",
-		"2006-01-02T15:04:05.000+0700",
 		"2006-01-02T15:04:05-0700",
 	}
 	for _, l := range layouts {

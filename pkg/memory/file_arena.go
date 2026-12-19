@@ -110,8 +110,11 @@ func OpenFileArena(path string) (*FileArena, error) {
 	capacity := binary.LittleEndian.Uint64(hdr[24:32])
 	fileSize := uint64(info.Size())
 
-	if segSize == 0 || fileSize%segSize != 0 {
+	if segSize < fileArenaHeaderSize || fileSize%segSize != 0 {
 		return nil, fmt.Errorf("invalid arena segment size %d for file size %d", segSize, fileSize)
+	}
+	if fileSize > segSize && segSize%uint64(os.Getpagesize()) != 0 {
+		return nil, fmt.Errorf("invalid arena segment size %d: must be page-aligned for multi-segment files", segSize)
 	}
 	if savedOffset < fileArenaHeaderSize || savedOffset > fileSize {
 		return nil, fmt.Errorf("invalid saved offset: %d (size=%d)", savedOffset, fileSize)
@@ -166,18 +169,23 @@ func (a *FileArena) UsedBytes() uint64 {
 func (a *FileArena) Path() string { return a.filePath }
 
 // Sync records the watermark in the header and flushes dirty pages via msync.
+// Uses an exclusive lock to drain in-flight allocations before publishing the
+// watermark and to serialize header writes.
 func (a *FileArena) Sync() error {
-	a.s.mu.RLock()
-	defer a.s.mu.RUnlock()
+	a.s.mu.Lock()
+	defer a.s.mu.Unlock()
 	if a.s.closed {
 		return ErrArenaClosed
 	}
 	return a.syncLocked()
 }
 
-// syncLocked is Sync without acquiring the lock. Callers must already hold s.mu.
+// syncLocked is Sync without acquiring the lock. Callers must hold s.mu.Lock().
 func (a *FileArena) syncLocked() error {
 	segs := *a.s.segs.Load()
+	if len(segs) == 0 {
+		return nil
+	}
 	// Flush data segments first, then publish the watermark, so a crash can
 	// never leave a header pointing past unflushed vectors.
 	for _, seg := range segs {
@@ -186,7 +194,10 @@ func (a *FileArena) syncLocked() error {
 		}
 	}
 	binary.LittleEndian.PutUint64(segs[0][8:16], a.s.offset.Load())
-	return msync(segs[0][:fileArenaHeaderSize])
+	if err := msync(segs[0][:fileArenaHeaderSize]); err != nil {
+		return err
+	}
+	return syscall.Fsync(a.fd)
 }
 
 func msync(b []byte) error {
@@ -205,14 +216,12 @@ func msync(b []byte) error {
 // It waits for in-flight reads and allocations, and is safe to call twice.
 func (a *FileArena) Close() error {
 	a.s.mu.Lock()
+	defer a.s.mu.Unlock()
 	if a.s.closed {
-		a.s.mu.Unlock()
 		return ErrArenaClosed
 	}
 	syncErr := a.syncLocked()
-	a.s.mu.Unlock()
-
-	_, unmapErr := a.s.closeWith(syscall.Munmap)
+	unmapErr := a.s.closeLocked(syscall.Munmap)
 	closeErr := syscall.Close(a.fd)
 	return errors.Join(syncErr, unmapErr, closeErr)
 }

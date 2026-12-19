@@ -2,7 +2,7 @@ groups:
   - name: yase-alerts
     rules:
       - alert: HighSearchLatencyP99
-        expr: histogram_quantile(0.99, rate(yase_search_latency_seconds_bucket[5m])) > 0.5
+        expr: histogram_quantile(0.99, sum by (le) (rate(yase_gateway_search_duration_seconds_bucket[5m]))) > 0.5
         for: 5m
         labels:
           severity: warning
@@ -11,7 +11,7 @@ groups:
           description: "P99 search latency has been above 500ms for 5 minutes."
 
       - alert: HighSearchLatencyP99Critical
-        expr: histogram_quantile(0.99, rate(yase_search_latency_seconds_bucket[5m])) > 2
+        expr: histogram_quantile(0.99, sum by (le) (rate(yase_gateway_search_duration_seconds_bucket[5m]))) > 2
         for: 2m
         labels:
           severity: critical
@@ -19,7 +19,7 @@ groups:
           summary: "Search P99 latency above 2s"
 
       - alert: HighSearchErrorRate
-        expr: rate(yase_search_errors_total[5m]) / rate(yase_search_latency_seconds_count[5m]) > 0.05
+        expr: sum(rate(yase_search_errors_total[5m])) / clamp_min(sum(rate(yase_gateway_search_duration_seconds_count[5m])), 0.001) > 0.05
         for: 5m
         labels:
           severity: warning
@@ -27,7 +27,7 @@ groups:
           summary: "Search error rate above 5%"
 
       - alert: ArenaAlmostFull
-        expr: yase_arena_usage_bytes / yase_arena_capacity_bytes > 0.9
+        expr: yase_memory_arena_used_bytes / clamp_min(yase_memory_arena_capacity_bytes, 1) > 0.9
         for: 10m
         labels:
           severity: warning
@@ -36,7 +36,7 @@ groups:
           description: "The off-heap vector arena is nearly full. Consider increasing arena_size_bytes or adding shards."
 
       - alert: ArenaFull
-        expr: yase_arena_usage_bytes / yase_arena_capacity_bytes > 0.98
+        expr: yase_memory_arena_used_bytes / clamp_min(yase_memory_arena_capacity_bytes, 1) > 0.98
         for: 2m
         labels:
           severity: critical
@@ -52,7 +52,7 @@ groups:
           summary: "Kafka consumer lag above 10k messages"
 
       - alert: EmbedderUnreachable
-        expr: rate(yase_search_errors_total{error_type="embedder"}[5m]) > 0
+        expr: sum(rate(yase_search_errors_total{error_type="embedder"}[5m])) > 0
         for: 2m
         labels:
           severity: critical
@@ -68,7 +68,7 @@ groups:
           summary: "Connector sync has been failing for 30 minutes"
 
       - alert: RaftLeaderFlapping
-        expr: changes(yase_raft_leader_changes_total[10m]) > 3
+        expr: changes(yase_raft_is_leader[10m]) > 3
         for: 5m
         labels:
           severity: warning
@@ -76,7 +76,7 @@ groups:
           summary: "Raft leader changing frequently"
 
       - alert: HighIngestErrorRate
-        expr: rate(yase_ingest_errors_total[5m]) > 0.1
+        expr: sum(rate(yase_worker_pool_jobs_processed_total{status="error"}[5m])) / clamp_min(sum(rate(yase_worker_pool_jobs_processed_total[5m])), 0.001) > 0.1
         for: 5m
         labels:
           severity: warning

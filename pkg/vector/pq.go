@@ -20,6 +20,9 @@ type ProductQuantizer struct {
 // NewProductQuantizer creates an untrained PQ with the given parameters.
 // Call Train() before Encode/Decode.
 func NewProductQuantizer(vecDim, m, ksub int) (*ProductQuantizer, error) {
+	if vecDim <= 0 || m <= 0 {
+		return nil, fmt.Errorf("pq: vecDim (%d) and M (%d) must be > 0", vecDim, m)
+	}
 	if vecDim%m != 0 {
 		return nil, fmt.Errorf("pq: vecDim (%d) must be divisible by M (%d)", vecDim, m)
 	}

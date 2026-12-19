@@ -30,11 +30,16 @@ func (ch *CollectionHandler) SetAuthEnabled(enabled bool) *CollectionHandler {
 }
 
 // requireScope wraps a handler in a scope check when auth is enabled.
+// Checking ch.authEnabled at request time prevents registration-order bypasses.
 func (ch *CollectionHandler) requireScope(scope string, next http.HandlerFunc) http.Handler {
-	if !ch.authEnabled {
-		return next
-	}
-	return auth.RequireScope(scope)(next)
+	guarded := auth.RequireScope(scope)(next)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !ch.authEnabled {
+			next.ServeHTTP(w, r)
+			return
+		}
+		guarded.ServeHTTP(w, r)
+	})
 }
 
 // callerTenant returns the authenticated tenant for this request. It is the

@@ -207,6 +207,11 @@ func splitLong(s string, maxChars int) []string {
 			for cut > 0 && !utf8.RuneStart(s[cut]) {
 				cut-- // never split inside a UTF-8 sequence
 			}
+			if cut == 0 {
+				// First rune is wider than maxChars; emit the whole rune to
+				// guarantee forward progress.
+				_, cut = utf8.DecodeRuneInString(s)
+			}
 		}
 		out = append(out, strings.TrimSpace(s[:cut]))
 		s = strings.TrimSpace(s[cut:])

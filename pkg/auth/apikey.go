@@ -36,8 +36,15 @@ func keyDigest(key string) [sha256.Size]byte {
 // NewAPIKeyAuthenticator creates an authenticator from a list of API key entries.
 func NewAPIKeyAuthenticator(entries []APIKeyEntry) *APIKeyAuthenticator {
 	keys := make(map[[sha256.Size]byte]*APIKeyEntry, len(entries))
-	for i := range entries {
-		keys[keyDigest(entries[i].Key)] = &entries[i]
+	for _, e := range entries {
+		digest := keyDigest(e.Key)
+		cp := APIKeyEntry{
+			TenantID: e.TenantID,
+			UserID:   e.UserID,
+			Roles:    append([]string(nil), e.Roles...),
+			Scopes:   append([]string(nil), e.Scopes...),
+		}
+		keys[digest] = &cp
 	}
 	return &APIKeyAuthenticator{keys: keys}
 }
@@ -75,9 +82,16 @@ func (a *APIKeyAuthenticator) Authenticate(_ context.Context, token string) (*Au
 
 // AddKey dynamically adds an API key (for management API use).
 func (a *APIKeyAuthenticator) AddKey(entry APIKeyEntry) {
+	digest := keyDigest(entry.Key)
+	cp := APIKeyEntry{
+		TenantID: entry.TenantID,
+		UserID:   entry.UserID,
+		Roles:    append([]string(nil), entry.Roles...),
+		Scopes:   append([]string(nil), entry.Scopes...),
+	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	a.keys[keyDigest(entry.Key)] = &entry
+	a.keys[digest] = &cp
 }
 
 // RemoveKey removes an API key.

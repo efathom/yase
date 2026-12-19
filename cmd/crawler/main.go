@@ -63,11 +63,12 @@ func main() {
 
 	slog.Info("Crawler node starting", "worker_id", *workerID, "mode", *mode)
 
+	var cleanup func()
 	switch *mode {
 	case "master":
-		runMaster(ctx, cfg, rdb)
+		cleanup = runMaster(ctx, cfg, rdb)
 	case "worker":
-		runWorker(ctx, cfg, rdb, *workerID, *masterURL)
+		cleanup = runWorker(ctx, cfg, rdb, *workerID, *masterURL)
 	default:
 		slog.Error("Unknown mode", "mode", *mode)
 		os.Exit(1)
@@ -84,6 +85,9 @@ func main() {
 	case <-ctx.Done():
 	}
 
+	if cleanup != nil {
+		cleanup()
+	}
 	slog.Info("Crawler shut down cleanly")
 }
 
@@ -134,7 +138,7 @@ func buildDomainFilter(cfg *config.Config) *coordinator.DomainFilter {
 	return f
 }
 
-func runMaster(ctx context.Context, cfg *config.Config, rdb *redis.Client) {
+func runMaster(ctx context.Context, cfg *config.Config, rdb *redis.Client) func() {
 	bloom := crawler.NewBloomFilter(rdb, "crawler:frontier")
 	frontierQueue := make(chan string, 10000)
 
@@ -142,10 +146,11 @@ func runMaster(ctx context.Context, cfg *config.Config, rdb *redis.Client) {
 	master.MaxPages = cfg.Crawler.MaxPages
 	master.APIToken = cfg.Crawler.MasterToken
 
-	// Start HTTP heartbeat + assignment + seed server
+	// Start HTTP heartbeat + assignment + seed + ack server
 	mux := http.NewServeMux()
 	mux.HandleFunc("/heartbeat", master.HeartbeatHandler)
 	mux.HandleFunc("/assign", master.AssignHandler)
+	mux.HandleFunc("/ack", master.AckHandler)
 	mux.HandleFunc("/seed", master.SeedHandler)
 	mux.HandleFunc("/discover", master.DiscoverHandler)
 
@@ -172,9 +177,15 @@ func runMaster(ctx context.Context, cfg *config.Config, rdb *redis.Client) {
 
 	// Start dead-worker reaper
 	go master.ReaperDaemon(ctx)
+
+	return func() {
+		shutCtx, cancel := context.WithTimeout(context.Background(), cfg.Server.ShutdownGrace)
+		defer cancel()
+		_ = srv.Shutdown(shutCtx)
+	}
 }
 
-func runWorker(ctx context.Context, cfg *config.Config, rdb *redis.Client, workerID, masterURL string) {
+func runWorker(ctx context.Context, cfg *config.Config, rdb *redis.Client, workerID, masterURL string) func() {
 	rl := crawler.NewGlobalRateLimiter(rdb)
 
 	jobs := make(chan string, 100)
@@ -189,7 +200,6 @@ func runWorker(ctx context.Context, cfg *config.Config, rdb *redis.Client, worke
 	worker.RateWindow = cfg.Crawler.RateWindow
 	worker.MaxRetries = cfg.Crawler.MaxRetries
 	worker.Heartbeat = cfg.Crawler.HeartbeatInterval
-	defer worker.Close()
 	worker.Start(ctx, cfg.Crawler.MaxWorkers)
 
 	// Stream results to ingestion service
@@ -197,18 +207,26 @@ func runWorker(ctx context.Context, cfg *config.Config, rdb *redis.Client, worke
 	dialOpts, err := auth.ClientDialOptions(cfg.Auth, cfg.TLS)
 	if err != nil {
 		slog.Error("failed to configure TLS", "error", err)
-		return
+		worker.Close()
+		os.Exit(1)
 	}
 	pool, err := client.NewConnectionPool(ingestionAddr, 4, dialOpts...)
 	if err != nil {
 		slog.Warn("could not connect to ingestion service", "error", err)
-		return
+		return worker.Close
 	}
 
+	streamDone := make(chan struct{})
 	go func() {
+		defer close(streamDone)
 		if err := glue.StreamToIngestion(ctx, results, pool); err != nil {
 			slog.Error("Streamer error", "error", err)
 		}
 		pool.Close()
 	}()
+
+	return func() {
+		<-streamDone
+		worker.Close()
+	}
 }

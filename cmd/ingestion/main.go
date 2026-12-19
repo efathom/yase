@@ -79,11 +79,13 @@ func main() {
 	opts := []grpc.ServerOption{
 		grpc.ReadBufferSize(16 * 1024),
 		grpc.WriteBufferSize(16 * 1024),
-		grpc.MaxRecvMsgSize(cfg.Server.MaxRecvMsgSize),
 		grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{
 			MinTime:             5 * time.Minute,
 			PermitWithoutStream: true,
 		}),
+	}
+	if cfg.Server.MaxRecvMsgSize > 0 {
+		opts = append(opts, grpc.MaxRecvMsgSize(cfg.Server.MaxRecvMsgSize))
 	}
 
 	authOpts, err := auth.ServerAuthTLS(cfg.Auth, cfg.TLS)

@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
@@ -52,7 +53,7 @@ func NewS3StoreFromConfig(ctx context.Context, cfg S3Config) (*S3StoreReal, erro
 	return &S3StoreReal{
 		client: client,
 		bucket: cfg.Bucket,
-		prefix: cfg.Prefix,
+		prefix: strings.Trim(cfg.Prefix, "/"),
 	}, nil
 }
 
@@ -114,13 +115,12 @@ func (s *S3StoreReal) List(ctx context.Context, prefix string) ([]string, error)
 			return nil, fmt.Errorf("ListObjectsV2: %w", err)
 		}
 		for _, obj := range page.Contents {
-			// Strip the store prefix to return relative paths
+			// Strip the store prefix (if configured) to return relative paths.
 			key := aws.ToString(obj.Key)
-			if len(key) > len(s.prefix)+1 {
-				paths = append(paths, key[len(s.prefix)+1:])
-			} else {
-				paths = append(paths, key)
+			if s.prefix != "" {
+				key = strings.TrimPrefix(key, s.prefix+"/")
 			}
+			paths = append(paths, key)
 		}
 	}
 	return paths, nil

@@ -33,8 +33,14 @@ func CosineDistance(a, b []float32) float32 {
 
 // DotProduct computes the dot product of two float32 vectors.
 func DotProduct(a, b []float32) float32 {
+	n := min(len(a), len(b))
+	if n == 0 {
+		return 0
+	}
+	_ = a[n-1]
+	_ = b[n-1]
 	var sum float32
-	for i := range a {
+	for i := 0; i < n; i++ {
 		sum += a[i] * b[i]
 	}
 	return sum

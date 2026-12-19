@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"strings"
 	"time"
 
@@ -120,16 +121,17 @@ func (c *Connector) readAllFiles(ctx context.Context, records chan<- connector.R
 		for _, siteID := range c.config.SiteIDs {
 			id, err := c.getDefaultDriveID(ctx, siteID)
 			if err != nil {
-				errs <- err
+				connector.SendError(ctx, errs, err)
 				continue
 			}
 			driveIDs = append(driveIDs, id)
 		}
-		if len(driveIDs) == 0 {
-			// Root site default drive
+		// Only fall back to "root" when no SiteIDs were configured; failing all
+		// configured sites must not silently widen scope to the root site.
+		if len(driveIDs) == 0 && len(c.config.SiteIDs) == 0 {
 			id, err := c.getDefaultDriveID(ctx, "root")
 			if err != nil {
-				errs <- err
+				connector.SendError(ctx, errs, err)
 				return
 			}
 			driveIDs = append(driveIDs, id)
@@ -142,7 +144,7 @@ func (c *Connector) readAllFiles(ctx context.Context, records chan<- connector.R
 }
 
 func (c *Connector) getDefaultDriveID(ctx context.Context, siteID string) (string, error) {
-	path := fmt.Sprintf("/sites/%s/drive", siteID)
+	path := fmt.Sprintf("/sites/%s/drive", url.PathEscape(siteID))
 	_, body, err := c.http.DoRequest(ctx, "GET", path, nil)
 	if err != nil {
 		return "", fmt.Errorf("get drive for site %s: %w", siteID, err)
@@ -150,7 +152,9 @@ func (c *Connector) getDefaultDriveID(ctx context.Context, siteID string) (strin
 	var resp struct {
 		ID string `json:"id"`
 	}
-	_ = json.Unmarshal(body, &resp)
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return "", fmt.Errorf("parse drive response for site %s: %w", siteID, err)
+	}
 	return resp.ID, nil
 }
 
@@ -184,7 +188,7 @@ func (c *Connector) listDriveItems(ctx context.Context, driveID string, records 
 				continue
 			}
 			if record != nil {
-				records <- *record
+				connector.SendRecord(ctx, records, *record)
 			}
 		}
 
@@ -202,15 +206,15 @@ func (c *Connector) readDelta(ctx context.Context, state *connector.SyncState, r
 		for _, siteID := range c.config.SiteIDs {
 			id, err := c.getDefaultDriveID(ctx, siteID)
 			if err != nil {
-				errs <- err
+				connector.SendError(ctx, errs, err)
 				continue
 			}
 			driveIDs = append(driveIDs, id)
 		}
-		if len(driveIDs) == 0 {
+		if len(driveIDs) == 0 && len(c.config.SiteIDs) == 0 {
 			id, err := c.getDefaultDriveID(ctx, "root")
 			if err != nil {
-				errs <- err
+				connector.SendError(ctx, errs, err)
 				return
 			}
 			driveIDs = append(driveIDs, id)
@@ -286,8 +290,13 @@ func (c *Connector) readDelta(ctx context.Context, state *connector.SyncState, r
 }
 
 func (c *Connector) itemToRecord(ctx context.Context, driveID string, item *graphDriveItem) (*connector.Record, error) {
+	// Check metadata size before downloading to prevent buffering oversized files.
+	if c.config.MaxObjectSize > 0 && item.Size > c.config.MaxObjectSize {
+		return nil, fmt.Errorf("item %s size %d exceeds maximum size of %d bytes", item.Name, item.Size, c.config.MaxObjectSize)
+	}
+
 	// Download file content
-	downloadPath := fmt.Sprintf("/drives/%s/items/%s/content", driveID, item.ID)
+	downloadPath := fmt.Sprintf("/drives/%s/items/%s/content", url.PathEscape(driveID), url.PathEscape(item.ID))
 	resp, body, err := c.http.DoRequest(ctx, "GET", downloadPath, nil)
 	if err != nil {
 		return nil, fmt.Errorf("download %s: %w", item.Name, err)

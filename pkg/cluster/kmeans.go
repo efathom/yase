@@ -50,6 +50,14 @@ func (cfg *KMeansConfig) Fit(vectors [][]float32) (*KMeansResult, error) {
 	}
 
 	dim := len(vectors[0])
+	if dim == 0 {
+		return nil, errors.New("kmeans: vectors must be non-empty")
+	}
+	for i := 1; i < n; i++ {
+		if len(vectors[i]) != dim {
+			return nil, errors.New("kmeans: all vectors must have the same dimension")
+		}
+	}
 	maxIter := cfg.MaxIterations
 	if maxIter <= 0 {
 		maxIter = 100
@@ -132,10 +140,21 @@ func (cfg *KMeansConfig) Fit(vectors [][]float32) (*KMeansResult, error) {
 		}
 	}
 
-	// Compute final inertia
+	// Recompute final assignments against final centroids so Assignments and
+	// Inertia are always consistent with the returned Centroids.
 	inertia := float64(0)
 	for i, v := range vectors {
-		inertia += float64(dist(v, centroids[assignments[i]]))
+		best := 0
+		bestDist := dist(v, centroids[0])
+		for c := 1; c < cfg.K; c++ {
+			d := dist(v, centroids[c])
+			if d < bestDist {
+				bestDist = d
+				best = c
+			}
+		}
+		assignments[i] = best
+		inertia += float64(bestDist)
 	}
 
 	return &KMeansResult{

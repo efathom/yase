@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"sync"
+	"time"
 
 	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/clientcredentials"
@@ -13,17 +14,20 @@ import (
 // Supports both client credentials (server-to-server) and authorization code
 // (user-delegated with refresh token) flows.
 type oauth2Authenticator struct {
-	tokenSource oauth2.TokenSource
-	mu          sync.Mutex
-	token       *oauth2.Token
+	oauthCfg   *oauth2.Config
+	ccCfg      *clientcredentials.Config
+	httpClient *http.Client
+	mu         sync.Mutex
+	token      *oauth2.Token
 }
 
 func newOAuth2Authenticator(cfg *AuthConfig) (*oauth2Authenticator, error) {
-	a := &oauth2Authenticator{}
+	a := &oauth2Authenticator{
+		httpClient: &http.Client{Timeout: 15 * time.Second},
+	}
 
 	if cfg.RefreshToken != "" {
-		// Authorization code flow — use refresh token
-		oauthCfg := &oauth2.Config{
+		a.oauthCfg = &oauth2.Config{
 			ClientID:     cfg.ClientID,
 			ClientSecret: cfg.ClientSecret,
 			Endpoint: oauth2.Endpoint{
@@ -32,36 +36,48 @@ func newOAuth2Authenticator(cfg *AuthConfig) (*oauth2Authenticator, error) {
 			},
 			Scopes: cfg.Scopes,
 		}
-		token := &oauth2.Token{RefreshToken: cfg.RefreshToken}
-		a.tokenSource = oauthCfg.TokenSource(context.Background(), token)
+		a.token = &oauth2.Token{RefreshToken: cfg.RefreshToken}
 	} else {
-		// Client credentials flow — server-to-server
-		ccCfg := &clientcredentials.Config{
+		a.ccCfg = &clientcredentials.Config{
 			ClientID:     cfg.ClientID,
 			ClientSecret: cfg.ClientSecret,
 			TokenURL:     cfg.TokenURL,
 			Scopes:       cfg.Scopes,
 		}
-		a.tokenSource = ccCfg.TokenSource(context.Background())
 	}
 
-	// Pre-fetch initial token
-	token, err := a.tokenSource.Token()
-	if err != nil {
+	// Pre-fetch initial token with bounded timeout.
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if err := a.Refresh(ctx); err != nil {
 		return nil, err
 	}
-	a.token = token
-
 	return a, nil
+}
+
+func (a *oauth2Authenticator) fetchFreshToken(ctx context.Context, refreshToken string) (*oauth2.Token, error) {
+	reqCtx := context.WithValue(ctx, oauth2.HTTPClient, a.httpClient)
+	if a.oauthCfg != nil {
+		// Construct a fresh TokenSource with an expired token carrying the
+		// refresh token so ReuseTokenSource always performs an exchange.
+		ts := a.oauthCfg.TokenSource(reqCtx, &oauth2.Token{RefreshToken: refreshToken})
+		return ts.Token()
+	}
+	return a.ccCfg.Token(reqCtx)
 }
 
 func (a *oauth2Authenticator) Apply(req *http.Request) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
-	// Auto-refresh expired tokens so a stale cached token is never sent.
 	if a.token == nil || !a.token.Valid() {
-		token, err := a.tokenSource.Token()
+		ctx, cancel := context.WithTimeout(req.Context(), 15*time.Second)
+		defer cancel()
+		var rt string
+		if a.token != nil {
+			rt = a.token.RefreshToken
+		}
+		token, err := a.fetchFreshToken(ctx, rt)
 		if err != nil {
 			return err
 		}
@@ -71,13 +87,19 @@ func (a *oauth2Authenticator) Apply(req *http.Request) error {
 	return nil
 }
 
+// Refresh forces a new token exchange (e.g., after HTTP 401 on a revoked token).
 func (a *oauth2Authenticator) Refresh(ctx context.Context) error {
-	token, err := a.tokenSource.Token()
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	var rt string
+	if a.token != nil {
+		rt = a.token.RefreshToken
+	}
+	token, err := a.fetchFreshToken(ctx, rt)
 	if err != nil {
 		return err
 	}
-	a.mu.Lock()
 	a.token = token
-	a.mu.Unlock()
 	return nil
 }

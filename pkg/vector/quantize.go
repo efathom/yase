@@ -9,7 +9,7 @@ import (
 // Each value is projected into [-128, 127] range based on the provided min/max bounds.
 func ScalarQuantize(vec []float32, min, max float32) []int8 {
 	quantized := make([]int8, len(vec))
-	if max == min {
+	if max <= min {
 		// Degenerate range: all values map to 0 (constant vector).
 		return quantized
 	}
@@ -53,8 +53,9 @@ func BinaryQuantize(vec []float32) []uint64 {
 // HammingDistance computes the Hamming distance between two binary-quantized vectors
 // using hardware XOR + POPCNT (single-cycle on modern CPUs).
 func HammingDistance(a, b []uint64) int {
+	n := min(len(a), len(b))
 	var dist int
-	for i := range a {
+	for i := 0; i < n; i++ {
 		dist += bits.OnesCount64(a[i] ^ b[i])
 	}
 	return dist

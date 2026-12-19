@@ -17,7 +17,7 @@ func NewFromConfig(cfg config.AuthConfig) (Authenticator, error) {
 	}
 	switch cfg.Method {
 	case "", "none":
-		return nil, nil
+		return nil, fmt.Errorf("auth.method: must be \"api_key\" or \"jwt\" when auth is enabled")
 	case "api_key":
 		entries := make([]APIKeyEntry, 0, len(cfg.APIKeys))
 		for _, k := range cfg.APIKeys {

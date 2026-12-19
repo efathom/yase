@@ -38,8 +38,8 @@ func newTLSTransport(bindAddr string, advertise net.Addr, server, client *tls.Co
 	if server == nil || client == nil {
 		return nil, errors.New("raft TLS requires server and client TLS configs")
 	}
-	if server.ClientAuth != tls.RequireAndVerifyClientCert {
-		return nil, errors.New("raft TLS requires mutual TLS (tls.client_auth: true)")
+	if server.ClientAuth != tls.RequireAndVerifyClientCert || server.ClientCAs == nil {
+		return nil, errors.New("raft TLS requires mutual TLS with an explicit cluster CA (tls.client_auth: true and tls.ca_path)")
 	}
 	ln, err := tls.Listen("tcp", bindAddr, server)
 	if err != nil {

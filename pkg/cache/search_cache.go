@@ -95,12 +95,33 @@ func (c *SearchCache) Get(query string, filters map[string]string, topK int) []i
 	return append([]index.ScoredResult(nil), entry.results...)
 }
 
+// Generation returns the current cache generation token. Callers can capture
+// this before executing a search and pass it to PutIfGeneration so a concurrent
+// write/delete invalidation cannot be overwritten by stale in-flight results.
+func (c *SearchCache) Generation() uint64 {
+	return c.currentGen()
+}
+
 // Put stores search results in the cache.
 func (c *SearchCache) Put(query string, filters map[string]string, topK int, results []index.ScoredResult) {
+	c.put(query, filters, topK, results, c.currentGen(), false)
+}
+
+// PutIfGeneration stores results only if the cache generation has not advanced
+// since capturedGen was read.
+func (c *SearchCache) PutIfGeneration(query string, filters map[string]string, topK int, results []index.ScoredResult, capturedGen uint64) {
+	c.put(query, filters, topK, results, capturedGen, true)
+}
+
+func (c *SearchCache) put(query string, filters map[string]string, topK int, results []index.ScoredResult, gen uint64, checkGen bool) {
 	key := c.cacheKey(query, filters, topK)
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
+
+	if checkGen && c.currentGen() != gen {
+		return
+	}
 
 	if el, ok := c.cache[key]; ok {
 		c.eviction.Remove(el)
@@ -119,7 +140,7 @@ func (c *SearchCache) Put(query string, filters map[string]string, topK int, res
 		key:        key,
 		results:    append([]index.ScoredResult(nil), results...),
 		createdAt:  time.Now(),
-		generation: c.currentGen(),
+		generation: gen,
 	}
 	el := c.eviction.PushFront(entry)
 	c.cache[key] = el

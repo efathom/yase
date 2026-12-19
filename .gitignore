@@ -1,5 +1,15 @@
 # Binaries
 /bin/
+/gateway
+/indexer
+/local
+/crawler
+/ingestion
+/cluster-node
+/dist-gateway
+/connector
+/yase-ctl
+/ingest-demo
 *.exe
 *.exe~
 *.dll

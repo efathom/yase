@@ -19,15 +19,23 @@ func NewLoadShedder(maxConcurrent int) *LoadShedder {
 }
 
 // HTTPMiddleware returns middleware that sheds load when at capacity.
+// Health and readiness probes bypass load shedding so orchestrators do not
+// restart healthy pods during transient load spikes.
 func (l *LoadShedder) HTTPMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/health" || r.URL.Path == "/ready" {
+			next.ServeHTTP(w, r)
+			return
+		}
 		select {
 		case l.semaphore <- struct{}{}:
 			defer func() { <-l.semaphore }()
 			next.ServeHTTP(w, r)
 		default:
+			w.Header().Set("Content-Type", "application/json")
 			w.Header().Set("Retry-After", "1")
-			http.Error(w, `{"error":"service overloaded, try again later"}`, http.StatusServiceUnavailable)
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":"service overloaded, try again later"}`))
 		}
 	})
 }

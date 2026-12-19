@@ -171,6 +171,6 @@ clean:
 	go clean ./...
 
 # Remove all Docker volumes and data
-clean-all: clean docker-down
-	docker volume prune -f
+clean-all: clean
+	docker compose -f deploy/docker-compose.yml down -v
 	rm -rf /tmp/yase-*

@@ -33,8 +33,15 @@ var blockedCIDRs = func() []*net.IPNet {
 		"255.255.255.255/32", // broadcast
 		"::/128",             // unspecified
 		"::1/128",            // IPv6 loopback
+		"64:ff9b::/96",       // RFC 6052 NAT64 well-known prefix
+		"64:ff9b:1::/48",     // RFC 8215 NAT64 local-use prefix
+		"100::/64",           // RFC 6666 discard-only
+		"2001:db8::/32",      // documentation
+		"2001::/32",          // Teredo tunneling
+		"2002::/16",          // 6to4 IPv4-embedded
 		"fc00::/7",           // IPv6 unique local
 		"fe80::/10",          // IPv6 link-local
+		"fec0::/10",          // deprecated site-local
 		"ff00::/8",           // IPv6 multicast
 	}
 	nets := make([]*net.IPNet, 0, len(ranges))

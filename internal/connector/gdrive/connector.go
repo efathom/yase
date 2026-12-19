@@ -122,24 +122,63 @@ func (c *Connector) Read(ctx context.Context, streams []connector.ConfiguredStre
 
 func (c *Connector) Close() error { return nil }
 
-func (c *Connector) readAllFiles(ctx context.Context, records chan<- connector.Record, errs chan<- error) {
+func escapeDriveQueryLiteral(s string) string {
+	s = strings.ReplaceAll(s, `\`, `\\`)
+	return strings.ReplaceAll(s, `'`, `\'`)
+}
+
+func (c *Connector) matchesFilters(file *drive.File) bool {
+	if len(c.config.FolderIDs) > 0 {
+		matched := false
+		for _, want := range c.config.FolderIDs {
+			for _, p := range file.Parents {
+				if p == want {
+					matched = true
+					break
+				}
+			}
+			if matched {
+				break
+			}
+		}
+		if !matched {
+			return false
+		}
+	}
+	if len(c.config.MIMETypeFilter) > 0 {
+		matched := false
+		for _, want := range c.config.MIMETypeFilter {
+			if file.MimeType == want {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return false
+		}
+	}
+	return true
+}
+
+func (c *Connector) readAllFiles(ctx context.Context, records chan<- connector.Record, errs chan<- error) bool {
 	query := "trashed = false"
 	if len(c.config.FolderIDs) > 0 {
 		var parts []string
 		for _, fid := range c.config.FolderIDs {
-			parts = append(parts, fmt.Sprintf("'%s' in parents", fid))
+			parts = append(parts, fmt.Sprintf("'%s' in parents", escapeDriveQueryLiteral(fid)))
 		}
 		query += " and (" + strings.Join(parts, " or ") + ")"
 	}
 	if len(c.config.MIMETypeFilter) > 0 {
 		var parts []string
 		for _, mime := range c.config.MIMETypeFilter {
-			parts = append(parts, fmt.Sprintf("mimeType = '%s'", mime))
+			parts = append(parts, fmt.Sprintf("mimeType = '%s'", escapeDriveQueryLiteral(mime)))
 		}
 		query += " and (" + strings.Join(parts, " or ") + ")"
 	}
 
 	pageToken := ""
+	ok := true
 	for {
 		call := c.service.Files.List().
 			Q(query).
@@ -155,14 +194,15 @@ func (c *Connector) readAllFiles(ctx context.Context, records chan<- connector.R
 
 		resp, err := call.Do()
 		if err != nil {
-			errs <- fmt.Errorf("list files: %w", err)
-			return
+			connector.SendError(ctx, errs, fmt.Errorf("list files: %w", err))
+			return false
 		}
 
 		for _, file := range resp.Files {
 			record, err := c.fileToRecord(ctx, file)
 			if err != nil {
-				errs <- fmt.Errorf("process file %s: %w", file.Id, err)
+				ok = false
+				connector.SendError(ctx, errs, fmt.Errorf("process file %s: %w", file.Id, err))
 				continue
 			}
 			if record != nil {
@@ -175,6 +215,7 @@ func (c *Connector) readAllFiles(ctx context.Context, records chan<- connector.R
 			break
 		}
 	}
+	return ok
 }
 
 func (c *Connector) readChanges(ctx context.Context, state *connector.SyncState, records chan<- connector.Record, errs chan<- error) {
@@ -190,14 +231,19 @@ func (c *Connector) readChanges(ctx context.Context, state *connector.SyncState,
 
 	if startToken == "" {
 		// First run: get initial token and do full read
-		resp, err := c.service.Changes.GetStartPageToken().Context(ctx).Do()
+		startCall := c.service.Changes.GetStartPageToken().Context(ctx)
+		if len(c.config.SharedDriveIDs) > 0 {
+			startCall = startCall.SupportsAllDrives(true)
+		}
+		resp, err := startCall.Do()
 		if err != nil {
-			errs <- fmt.Errorf("get start page token: %w", err)
+			connector.SendError(ctx, errs, fmt.Errorf("get start page token: %w", err))
 			return
 		}
-		c.readAllFiles(ctx, records, errs)
-		cursorJSON, _ := json.Marshal(map[string]string{"page_token": resp.StartPageToken})
-		state.SetStreamState("files", cursorJSON)
+		if c.readAllFiles(ctx, records, errs) {
+			cursorJSON, _ := json.Marshal(map[string]string{"page_token": resp.StartPageToken})
+			state.SetStreamState("files", cursorJSON)
+		}
 		return
 	}
 
@@ -206,18 +252,21 @@ func (c *Connector) readChanges(ctx context.Context, state *connector.SyncState,
 	var latestToken string
 	for {
 		call := c.service.Changes.List(pageToken).
-			Fields("nextPageToken, newStartPageToken, changes(fileId, removed, file(id, name, mimeType, modifiedTime, webViewLink, owners, size))").
+			Fields("nextPageToken, newStartPageToken, changes(fileId, removed, file(id, name, mimeType, modifiedTime, webViewLink, owners, size, trashed, parents))").
 			PageSize(c.config.PageSize).
 			Context(ctx)
+		if len(c.config.SharedDriveIDs) > 0 {
+			call = call.SupportsAllDrives(true).IncludeItemsFromAllDrives(true)
+		}
 
 		resp, err := call.Do()
 		if err != nil {
-			errs <- fmt.Errorf("list changes: %w", err)
+			connector.SendError(ctx, errs, fmt.Errorf("list changes: %w", err))
 			return
 		}
 
 		for _, change := range resp.Changes {
-			if change.Removed || change.File == nil {
+			if change.Removed || change.File == nil || change.File.Trashed {
 				if change.FileId != "" {
 					connector.SendRecord(ctx, records, connector.Record{
 						StreamName: "files",
@@ -226,6 +275,9 @@ func (c *Connector) readChanges(ctx context.Context, state *connector.SyncState,
 						EmittedAt:  time.Now(),
 					})
 				}
+				continue
+			}
+			if !c.matchesFilters(change.File) {
 				continue
 			}
 
@@ -272,9 +324,20 @@ func (c *Connector) fileToRecord(ctx context.Context, file *drive.File) (*connec
 			return nil, fmt.Errorf("export doc %s: %w", file.Id, err)
 		}
 		mimeType = "text/plain"
-	} else if file.MimeType == "application/vnd.google-apps.spreadsheet" ||
-		file.MimeType == "application/vnd.google-apps.presentation" {
-		// Export as plain text
+	} else if file.MimeType == "application/vnd.google-apps.spreadsheet" {
+		// Google Sheets cannot be exported as text/plain; export as CSV.
+		resp, err := c.service.Files.Export(file.Id, "text/csv").Context(ctx).Download()
+		if err != nil {
+			return nil, fmt.Errorf("export spreadsheet: %w", err)
+		}
+		defer resp.Body.Close()
+		content, err = connector.ReadLimited(resp.Body, c.config.MaxObjectSize)
+		if err != nil {
+			return nil, fmt.Errorf("export spreadsheet %s: %w", file.Id, err)
+		}
+		mimeType = "text/csv"
+	} else if file.MimeType == "application/vnd.google-apps.presentation" {
+		// Export Slides as plain text
 		resp, err := c.service.Files.Export(file.Id, "text/plain").Context(ctx).Download()
 		if err != nil {
 			return nil, fmt.Errorf("export: %w", err)

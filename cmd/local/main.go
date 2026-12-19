@@ -132,7 +132,6 @@ func main() {
 		defer auditLog.Close()
 	}
 	mux := http.NewServeMux()
-	handler.RegisterRoutes(mux)
 	collectionHandler := gateway.NewCollectionHandler(mgr)
 
 	opts := gateway.ChainOptions{
@@ -154,10 +153,12 @@ func main() {
 		}
 	}
 
-	// Registered after SetAuthEnabled so the routes carry their scope checks.
+	// Registered after SetAuthEnabled so all routes carry their scope checks.
+	handler.RegisterRoutes(mux)
 	collectionHandler.RegisterRoutes(mux)
 
 	if rl := app.RateLimiter(cfg); rl != nil {
+		defer rl.Close()
 		opts.RateLimiter = rl
 	}
 

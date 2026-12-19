@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -121,26 +122,37 @@ func (c *Connector) Read(ctx context.Context, streams []connector.ConfiguredStre
 		defer close(records)
 		defer close(errs)
 
-		// Resolve usernames to IDs if needed
+		// Resolve usernames into a local copy so c.config.UserIDs is never
+		// mutated or duplicated across repeated sync runs.
+		userIDs := append([]string(nil), c.config.UserIDs...)
 		if len(c.config.Usernames) > 0 {
 			ids, err := c.resolveUsernames(ctx)
 			if err != nil {
-				errs <- err
+				connector.SendError(ctx, errs, err)
 			} else {
-				c.config.UserIDs = append(c.config.UserIDs, ids...)
+				seen := make(map[string]bool, len(userIDs))
+				for _, id := range userIDs {
+					seen[id] = true
+				}
+				for _, id := range ids {
+					if !seen[id] {
+						seen[id] = true
+						userIDs = append(userIDs, id)
+					}
+				}
 			}
 		}
 
 		for _, stream := range streams {
 			switch stream.Name {
 			case "timelines":
-				c.readTimelines(ctx, stream, state, records, errs)
+				c.readTimelines(ctx, userIDs, stream, state, records, errs)
 			case "search":
 				c.readSearch(ctx, stream, state, records, errs)
 			case "lists":
 				c.readLists(ctx, stream, state, records, errs)
 			default:
-				errs <- fmt.Errorf("unknown stream: %s", stream.Name)
+				connector.SendError(ctx, errs, fmt.Errorf("unknown stream: %s", stream.Name))
 			}
 		}
 	}()
@@ -151,8 +163,9 @@ func (c *Connector) Read(ctx context.Context, streams []connector.ConfiguredStre
 func (c *Connector) Close() error { return nil }
 
 func (c *Connector) resolveUsernames(ctx context.Context) ([]string, error) {
-	usernames := strings.Join(c.config.Usernames, ",")
-	path := fmt.Sprintf("/users/by?usernames=%s", usernames)
+	params := url.Values{}
+	params.Set("usernames", strings.Join(c.config.Usernames, ","))
+	path := "/users/by?" + params.Encode()
 	_, body, err := c.http.DoRequest(ctx, "GET", path, nil)
 	if err != nil {
 		return nil, fmt.Errorf("resolve usernames: %w", err)
@@ -164,7 +177,9 @@ func (c *Connector) resolveUsernames(ctx context.Context) ([]string, error) {
 			Username string `json:"username"`
 		} `json:"data"`
 	}
-	_ = json.Unmarshal(body, &resp)
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return nil, fmt.Errorf("parse usernames: %w", err)
+	}
 
 	var ids []string
 	for _, u := range resp.Data {
@@ -173,22 +188,23 @@ func (c *Connector) resolveUsernames(ctx context.Context) ([]string, error) {
 	return ids, nil
 }
 
-func (c *Connector) readTimelines(ctx context.Context, stream connector.ConfiguredStream, state *connector.SyncState, records chan<- connector.Record, errs chan<- error) {
-	for _, userID := range c.config.UserIDs {
+func (c *Connector) readTimelines(ctx context.Context, userIDs []string, stream connector.ConfiguredStream, state *connector.SyncState, records chan<- connector.Record, errs chan<- error) {
+	for _, userID := range userIDs {
 		stateKey := "timeline:" + userID
 		sinceID := c.getSinceID(state, stateKey, stream.SyncMode)
 
-		path := fmt.Sprintf("/users/%s/tweets?max_results=%d&tweet.fields=created_at,author_id,conversation_id,public_metrics",
-			userID, c.config.MaxResults)
+		params := url.Values{}
+		params.Set("max_results", strconv.Itoa(max(10, c.config.MaxResults)))
+		params.Set("tweet.fields", "created_at,author_id,conversation_id,public_metrics")
 		if sinceID != "" {
-			path += "&since_id=" + sinceID
+			params.Set("since_id", sinceID)
 		}
 		if !c.config.IncludeRTs {
-			path += "&exclude=retweets"
+			params.Set("exclude", "retweets")
 		}
+		path := fmt.Sprintf("/users/%s/tweets?%s", url.PathEscape(userID), params.Encode())
 
-		latestID := c.fetchTweets(ctx, path, stateKey, records, errs)
-		if latestID != "" {
+		if latestID, ok := c.fetchTweets(ctx, path, stateKey, records, errs); ok && latestID != "" {
 			c.saveSinceID(state, stateKey, latestID)
 		}
 	}
@@ -199,14 +215,16 @@ func (c *Connector) readSearch(ctx context.Context, stream connector.ConfiguredS
 		stateKey := "search:" + query
 		sinceID := c.getSinceID(state, stateKey, stream.SyncMode)
 
-		path := fmt.Sprintf("/tweets/search/recent?query=%s&max_results=%d&tweet.fields=created_at,author_id,conversation_id,public_metrics",
-			strings.ReplaceAll(query, " ", "%20"), c.config.MaxResults)
+		params := url.Values{}
+		params.Set("query", query)
+		params.Set("max_results", strconv.Itoa(max(10, c.config.MaxResults)))
+		params.Set("tweet.fields", "created_at,author_id,conversation_id,public_metrics")
 		if sinceID != "" {
-			path += "&since_id=" + sinceID
+			params.Set("since_id", sinceID)
 		}
+		path := "/tweets/search/recent?" + params.Encode()
 
-		latestID := c.fetchTweets(ctx, path, stateKey, records, errs)
-		if latestID != "" {
+		if latestID, ok := c.fetchTweets(ctx, path, stateKey, records, errs); ok && latestID != "" {
 			c.saveSinceID(state, stateKey, latestID)
 		}
 	}
@@ -217,39 +235,40 @@ func (c *Connector) readLists(ctx context.Context, stream connector.ConfiguredSt
 		stateKey := "list:" + listID
 		sinceID := c.getSinceID(state, stateKey, stream.SyncMode)
 
-		path := fmt.Sprintf("/lists/%s/tweets?max_results=%d&tweet.fields=created_at,author_id,conversation_id,public_metrics",
-			listID, c.config.MaxResults)
+		params := url.Values{}
+		params.Set("max_results", strconv.Itoa(max(10, c.config.MaxResults)))
+		params.Set("tweet.fields", "created_at,author_id,conversation_id,public_metrics")
 		if sinceID != "" {
-			path += "&since_id=" + sinceID
+			params.Set("since_id", sinceID)
 		}
+		path := fmt.Sprintf("/lists/%s/tweets?%s", url.PathEscape(listID), params.Encode())
 
-		latestID := c.fetchTweets(ctx, path, stateKey, records, errs)
-		if latestID != "" {
+		if latestID, ok := c.fetchTweets(ctx, path, stateKey, records, errs); ok && latestID != "" {
 			c.saveSinceID(state, stateKey, latestID)
 		}
 	}
 }
 
-func (c *Connector) fetchTweets(ctx context.Context, path, stateKey string, records chan<- connector.Record, errs chan<- error) string {
+func (c *Connector) fetchTweets(ctx context.Context, path, stateKey string, records chan<- connector.Record, errs chan<- error) (string, bool) {
 	var latestID string
 	paginationToken := ""
 
 	for {
 		reqPath := path
 		if paginationToken != "" {
-			reqPath += "&pagination_token=" + paginationToken
+			reqPath += "&pagination_token=" + url.QueryEscape(paginationToken)
 		}
 
 		_, body, err := c.http.DoRequest(ctx, "GET", reqPath, nil)
 		if err != nil {
-			errs <- fmt.Errorf("fetch tweets: %w", err)
-			return latestID
+			connector.SendError(ctx, errs, fmt.Errorf("fetch tweets: %w", err))
+			return "", false
 		}
 
 		var resp tweetResponse
 		if err := json.Unmarshal(body, &resp); err != nil {
-			errs <- fmt.Errorf("parse tweets: %w", err)
-			return latestID
+			connector.SendError(ctx, errs, fmt.Errorf("parse tweets: %w", err))
+			return "", false
 		}
 
 		for _, tweet := range resp.Data {
@@ -290,7 +309,7 @@ func (c *Connector) fetchTweets(ctx context.Context, path, stateKey string, reco
 		paginationToken = resp.Meta.NextToken
 	}
 
-	return latestID
+	return latestID, true
 }
 
 func (c *Connector) getSinceID(state *connector.SyncState, stateKey string, mode connector.SyncMode) string {

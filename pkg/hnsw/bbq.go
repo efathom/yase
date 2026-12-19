@@ -3,6 +3,7 @@ package hnsw
 import (
 	"encoding/binary"
 	"math"
+	"math/bits"
 	"sort"
 
 	"github.com/efathom/yase/pkg/vector"
@@ -13,31 +14,49 @@ import (
 // oversample controls how many candidates to retrieve before rescoring (e.g., 3
 // means retrieve 3*k candidates via Hamming, then rescore to k).
 func (g *Graph) SearchBBQ(queryVec []float32, k int, ef int, oversample int) []Candidate {
+	if k <= 0 || len(queryVec) != g.cfg.VecDim {
+		return nil
+	}
+	if !g.cfg.BBQEnabled {
+		return g.Search(queryVec, k, ef)
+	}
+	if oversample < 1 {
+		oversample = 1
+	}
+
+	g.mu.RLock()
 	ep := g.entryPoint.Load()
+	maxLvl := g.maxLevel
+	g.mu.RUnlock()
 	if ep == nil {
 		return nil
 	}
 
 	// Binary-quantize the query
 	queryBin := vector.BinaryQuantize(queryVec)
-	binByteLen := len(queryBin) * 8
 
-	// Binary distance function: Hamming distance via arena byte lookup
+	// Zero-allocation Hamming distance directly over arena bytes.
 	binaryDistFunc := func(id uint32) float32 {
 		n := g.getNode(id)
 		if n == nil || n.BinaryVectorLen == 0 {
 			return math.MaxFloat32
 		}
 		nodeBytes := g.arena.GetBytes(n.BinaryVectorOffset, n.BinaryVectorLen)
-		// Convert bytes back to []uint64 for Hamming distance
-		nodeBlocks := bytesToUint64(nodeBytes, binByteLen)
-		return float32(vector.HammingDistance(queryBin, nodeBlocks))
+		var dist int
+		for i, qWord := range queryBin {
+			off := i * 8
+			var word uint64
+			if off+8 <= len(nodeBytes) {
+				word = binary.LittleEndian.Uint64(nodeBytes[off : off+8])
+			} else if off < len(nodeBytes) {
+				for j, bv := range nodeBytes[off:] {
+					word |= uint64(bv) << (j * 8)
+				}
+			}
+			dist += bits.OnesCount64(qWord ^ word)
+		}
+		return float32(dist)
 	}
-
-	// Greedy descent through upper layers using binary distance
-	g.mu.RLock()
-	maxLvl := g.maxLevel
-	g.mu.RUnlock()
 
 	currentEP := ep.ID
 	for l := maxLvl; l > 0; l-- {
@@ -49,7 +68,7 @@ func (g *Graph) SearchBBQ(queryVec []float32, k int, ef int, oversample int) []C
 
 	// Bounded search at layer 0 with oversampling
 	efBBQ := ef
-	if oversample*k > ef {
+	if oversample*k > efBBQ {
 		efBBQ = oversample * k
 	}
 	candidates := SearchLayer(currentEP, efBBQ, 0, g.getEdges, binaryDistFunc)
@@ -69,32 +88,4 @@ func (g *Graph) SearchBBQ(queryVec []float32, k int, ef int, oversample int) []C
 		rescored = rescored[:k]
 	}
 	return rescored
-}
-
-// bytesToUint64 converts a byte slice to []uint64 for Hamming distance.
-// expectedByteLen is the total expected size in bytes.
-func bytesToUint64(b []byte, expectedByteLen int) []uint64 {
-	n := expectedByteLen / 8
-	if n == 0 {
-		n = 1
-	}
-	result := make([]uint64, n)
-	for i := 0; i < n && i*8 < len(b); i++ {
-		end := (i + 1) * 8
-		if end > len(b) {
-			end = len(b)
-		}
-		// Read as many bytes as available (up to 8)
-		var val uint64
-		chunk := b[i*8 : end]
-		if len(chunk) == 8 {
-			val = binary.LittleEndian.Uint64(chunk)
-		} else {
-			for j, bv := range chunk {
-				val |= uint64(bv) << (j * 8)
-			}
-		}
-		result[i] = val
-	}
-	return result
 }

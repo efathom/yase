@@ -21,6 +21,11 @@ type deleteResponse struct {
 	DeletedCount int    `json:"deleted_count"`
 }
 
+const (
+	maxDeleteDocIDs = 1000
+	maxFilters      = 32
+)
+
 func (h *Handler) handleDelete(w http.ResponseWriter, r *http.Request) {
 	ds, ok := h.Searcher.(DeleteSearcher)
 	if !ok {
@@ -37,6 +42,10 @@ func (h *Handler) handleDelete(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(req.DocIDs) == 0 {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "doc_ids is required"})
+		return
+	}
+	if len(req.DocIDs) > maxDeleteDocIDs {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "too many doc_ids (max 1000)"})
 		return
 	}
 
@@ -74,6 +83,10 @@ func (h *Handler) handleDeleteByQuery(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(req.Filters) == 0 {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "filters is required"})
+		return
+	}
+	if len(req.Filters) > maxFilters {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "too many filters"})
 		return
 	}
 

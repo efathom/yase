@@ -136,7 +136,11 @@ func (d *IndexingDaemon) SetOptions(o DaemonOptions) {
 // Start runs the consumer until ctx is cancelled. On shutdown it drains
 // in-flight messages and performs a final checkpoint + commit.
 func (d *IndexingDaemon) Start(ctx context.Context) error {
-	go d.reportLag(ctx)
+	lagDone := make(chan struct{})
+	go func() {
+		defer close(lagDone)
+		d.reportLag(ctx)
+	}()
 
 	queues := make([]chan *inflight, d.opts.Workers)
 	var wg sync.WaitGroup
@@ -196,6 +200,7 @@ func (d *IndexingDaemon) Start(ctx context.Context) error {
 	}
 	wg.Wait()
 	<-commitDone
+	<-lagDone
 
 	// Final commit of everything that completed, with a fresh deadline.
 	finalCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -389,7 +394,12 @@ func (t *offsetTracker) ready() []kafka.Message {
 			}
 			i++
 		}
-		t.pending[p] = list[i:]
+		clear(list[:i])
+		if i == len(list) {
+			delete(t.pending, p)
+		} else {
+			t.pending[p] = list[i:]
+		}
 	}
 	out := make([]kafka.Message, 0, len(t.readyMsg))
 	for p, m := range t.readyMsg {
@@ -414,7 +424,7 @@ func (t *offsetTracker) markCommitted(msgs []kafka.Message) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	for _, m := range msgs {
-		if m.Offset > t.committed[m.Partition] {
+		if c, ok := t.committed[m.Partition]; !ok || m.Offset > c {
 			t.committed[m.Partition] = m.Offset
 		}
 	}

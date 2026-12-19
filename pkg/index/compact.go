@@ -1,7 +1,9 @@
 package index
 
 import (
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"sort"
 
@@ -45,17 +47,49 @@ func (he *HybridEngine) Compact() error {
 		return err
 	}
 
+	if he.store != nil {
+		fa, ok := newArena.(*memory.FileArena)
+		if !ok {
+			newArena.Close()
+			_ = os.RemoveAll(he.store.genDir(newGen))
+			return errors.New("persistent engine requires a file-backed arena")
+		}
+		if err := fa.Sync(); err != nil {
+			newArena.Close()
+			_ = os.RemoveAll(he.store.genDir(newGen))
+			return fmt.Errorf("persist compacted generation: arena sync: %w", err)
+		}
+		if err := writeAtomicFile(he.store.snapPath(newGen), func(out io.Writer) error {
+			return writeSnapshotState(out, he.VecDim, he.CentroidRate, he.nextID.Load(), 0, newGraph, newIF, newOffsets)
+		}); err != nil {
+			newArena.Close()
+			_ = os.RemoveAll(he.store.genDir(newGen))
+			return fmt.Errorf("persist compacted generation: %w", err)
+		}
+		if err := he.store.writeCurrent(newGen); err != nil {
+			newArena.Close()
+			_ = os.RemoveAll(he.store.genDir(newGen))
+			return fmt.Errorf("persist compacted generation: %w", err)
+		}
+	}
+
 	// Swap under the exclusive lifecycle lock (waits for in-flight searches).
+	// Disk persistence is already complete, so searches are only paused for
+	// the in-memory pointer swap.
 	he.lifecycleMu.Lock()
 	if he.closed.Load() {
 		he.lifecycleMu.Unlock()
 		newArena.Close()
+		if he.store != nil {
+			_ = os.RemoveAll(he.store.genDir(newGen))
+		}
 		return ErrEngineClosed
 	}
 	oldArena := he.Arena
 	oldGen := 0
 	if he.store != nil {
 		oldGen = he.store.gen
+		he.store.gen = newGen
 	}
 	he.Arena = newArena
 	he.Graph = newGraph
@@ -64,22 +98,11 @@ func (he *HybridEngine) Compact() error {
 	he.ifMu.Unlock()
 	he.deadBytes.Store(0)
 	he.gen.Add(1)
-
-	var persistErr error
-	if he.store != nil {
-		he.store.gen = newGen
-		if persistErr = he.checkpointLocked(newGen); persistErr == nil {
-			persistErr = he.store.writeCurrent(newGen)
-		}
-	}
 	he.lifecycleMu.Unlock()
 
 	oldArena.Close()
-	if he.store != nil && persistErr == nil {
+	if he.store != nil {
 		_ = os.RemoveAll(he.store.genDir(oldGen))
-	}
-	if persistErr != nil {
-		return fmt.Errorf("persist compacted generation: %w", persistErr)
 	}
 	return nil
 }

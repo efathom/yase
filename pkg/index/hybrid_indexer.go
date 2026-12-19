@@ -77,6 +77,7 @@ type HybridEngine struct {
 	EfSearch           int               // HNSW search width (ef)
 	Reranker           reranker.Reranker // nil = disabled
 	RerankerCandidates int               // how many RRF candidates to feed to reranker
+	rerankMu           sync.RWMutex      // guards concurrent SetReranker vs HybridSearch
 	Probes             int               // centroids probed per query (0 = scale with corpus)
 
 	ifMu          sync.RWMutex
@@ -237,12 +238,38 @@ type preparedDoc struct {
 	isCentroid bool
 }
 
+// SetReranker atomically updates the cross-encoder reranker and candidate count.
+func (he *HybridEngine) SetReranker(r reranker.Reranker, candidates int) {
+	he.rerankMu.Lock()
+	he.Reranker = r
+	he.RerankerCandidates = candidates
+	he.rerankMu.Unlock()
+}
+
+func (he *HybridEngine) getReranker() (reranker.Reranker, int) {
+	he.rerankMu.RLock()
+	r, c := he.Reranker, he.RerankerCandidates
+	he.rerankMu.RUnlock()
+	return r, c
+}
+
+// GetDocumentsByIDs fetches stored documents from Bluge while holding the
+// engine lifecycle read lock so concurrent Close() cannot close BlugeStore
+// out from under the caller.
+func (he *HybridEngine) GetDocumentsByIDs(ctx context.Context, ids []uint32) (map[uint32]SearchHit, error) {
+	if err := he.acquire(); err != nil {
+		return nil, err
+	}
+	defer he.release()
+	return he.BlugeStore.GetDocumentsByIDs(ctx, ids)
+}
+
 // IngestBatch atomically replaces every document matching replace (if
 // non-empty) with docs. The text-index side is a single Bluge batch, so a
 // reader sees either the old version or the new one, never a mix.
 func (he *HybridEngine) IngestBatch(ctx context.Context, replace map[string]string, docs []Document) error {
-	he.writeMu.RLock()
-	defer he.writeMu.RUnlock()
+	he.writeMu.Lock()
+	defer he.writeMu.Unlock()
 	if err := he.acquire(); err != nil {
 		return err
 	}
@@ -361,7 +388,11 @@ func (he *HybridEngine) unlinkLeafLocked(id uint32) {
 			break
 		}
 	}
-	he.invertedFiles[c] = list
+	if len(list) == 0 {
+		delete(he.invertedFiles, c)
+	} else {
+		he.invertedFiles[c] = list
+	}
 	delete(he.leafCentroid, id)
 }
 
@@ -435,8 +466,8 @@ func (he *HybridEngine) VectorOffset(id uint32) (uint64, bool) {
 // delete-by-ID path: knowing another tenant's document IDs is not sufficient to
 // delete them. Pass nil for an unconstrained delete.
 func (he *HybridEngine) Delete(ctx context.Context, docIDs []uint32, filters map[string]string) (int, error) {
-	he.writeMu.RLock()
-	defer he.writeMu.RUnlock()
+	he.writeMu.Lock()
+	defer he.writeMu.Unlock()
 	if err := he.acquire(); err != nil {
 		return 0, err
 	}
@@ -479,8 +510,8 @@ func (he *HybridEngine) DeleteByFilter(ctx context.Context, filters map[string]s
 	if len(filters) == 0 {
 		return 0, errors.New("delete by filter requires at least one filter")
 	}
-	he.writeMu.RLock()
-	defer he.writeMu.RUnlock()
+	he.writeMu.Lock()
+	defer he.writeMu.Unlock()
 	if err := he.acquire(); err != nil {
 		return 0, err
 	}
@@ -497,9 +528,12 @@ func (he *HybridEngine) DeleteByFilter(ctx context.Context, filters map[string]s
 // first. It waits for in-flight operations; later operations return
 // ErrEngineClosed.
 func (he *HybridEngine) Close() error {
+	he.writeMu.Lock()
+	defer he.writeMu.Unlock()
+
 	var snapErr error
 	if he.store != nil && !he.closed.Load() {
-		snapErr = he.Checkpoint()
+		snapErr = he.checkpointLocked(he.store.gen)
 	}
 
 	he.lifecycleMu.Lock()

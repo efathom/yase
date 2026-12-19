@@ -55,12 +55,18 @@ func (h *Handler) handleRAG(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, RAGResponse{Status: "error: invalid JSON"})
 		return
 	}
-	if req.Query == "" {
-		writeJSON(w, http.StatusBadRequest, RAGResponse{Status: "error: query is required"})
+	if errMsg := validateQuery(req.Query); errMsg != "" {
+		writeJSON(w, http.StatusBadRequest, RAGResponse{Status: "error: " + errMsg})
+		return
+	}
+	if len(req.Filters) > maxFilters {
+		writeJSON(w, http.StatusBadRequest, RAGResponse{Status: "error: too many filters"})
 		return
 	}
 	if req.TopK <= 0 {
 		req.TopK = 5
+	} else if req.TopK > maxTopK {
+		req.TopK = maxTopK
 	}
 
 	// Embed query

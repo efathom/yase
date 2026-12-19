@@ -23,6 +23,10 @@ func (h *Handler) handleSuggest(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "q parameter required"})
 		return
 	}
+	if len(q) > 256 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "q parameter exceeds maximum length of 256 bytes"})
+		return
+	}
 
 	limit := 10
 	if l := r.URL.Query().Get("limit"); l != "" {

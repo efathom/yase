@@ -64,21 +64,25 @@ if ! command -v vegeta &> /dev/null; then
   exit 0
 fi
 
+VEGETA_ARGS=(
+  -rate="${RATE}/s"
+  -header="Content-Type: application/json"
+)
+if [ -n "$API_KEY" ]; then
+  VEGETA_ARGS+=(-header="X-API-Key: $API_KEY")
+fi
+
 # Vegeta attack
 echo "POST $URL/search" | vegeta attack \
-  -rate="${RATE}/s" \
+  "${VEGETA_ARGS[@]}" \
   -duration="${DURATION}s" \
   -body=<(echo "$BODY") \
-  -header="Content-Type: application/json" \
-  ${API_KEY:+-header="X-API-Key: $API_KEY"} \
   | vegeta report
 
 echo ""
 echo "=== Latency Histogram ==="
 echo "POST $URL/search" | vegeta attack \
-  -rate="${RATE}/s" \
+  "${VEGETA_ARGS[@]}" \
   -duration="10s" \
   -body=<(echo "$BODY") \
-  -header="Content-Type: application/json" \
-  ${API_KEY:+-header="X-API-Key: $API_KEY"} \
   | vegeta report -type=hist[0,10ms,25ms,50ms,100ms,250ms,500ms,1s]

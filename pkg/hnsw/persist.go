@@ -152,8 +152,14 @@ func RestoreGraph(r io.Reader, arena memory.Arena, cfg Config) (*Graph, error) {
 		cfg.EfSearch = 50
 	}
 
+	if maxLevel < 0 || maxLevel > maxPersistedLevel {
+		return nil, fmt.Errorf("corrupt graph snapshot: maxLevel=%d", maxLevel)
+	}
+
 	g := NewGraph(arena, cfg)
 	g.maxLevel = maxLevel
+	arenaUsed := arena.UsedBytes()
+	vecBytes := uint64(cfg.VecDim) * 4
 
 	// Read nodes
 	for i := uint32(0); i < nodeCount; i++ {
@@ -170,9 +176,18 @@ func RestoreGraph(r io.Reader, arena memory.Arena, cfg Config) (*Graph, error) {
 		numLayers := int(binary.LittleEndian.Uint32(nodeBuf[28:32]))
 
 		// Bounds-check before allocating so a corrupt file cannot trigger a
-		// huge allocation or an out-of-range edge slice.
+		// huge allocation or an out-of-range edge slice / arena panic.
 		if level < 0 || level > maxPersistedLevel || numLayers != level+1 {
 			return nil, fmt.Errorf("corrupt graph snapshot: node %d level=%d layers=%d", id, level, numLayers)
+		}
+		if vectorOffset > arenaUsed || vecBytes > arenaUsed-vectorOffset || vectorOffset%4 != 0 {
+			return nil, fmt.Errorf("corrupt graph snapshot: node %d invalid vectorOffset=%d (used=%d)", id, vectorOffset, arenaUsed)
+		}
+		if binaryVectorLen < 0 {
+			return nil, fmt.Errorf("corrupt graph snapshot: node %d negative binaryVectorLen=%d", id, binaryVectorLen)
+		}
+		if binaryVectorLen > 0 && (binaryVectorOffset > arenaUsed || uint64(binaryVectorLen) > arenaUsed-binaryVectorOffset) {
+			return nil, fmt.Errorf("corrupt graph snapshot: node %d invalid binaryVectorOffset=%d len=%d (used=%d)", id, binaryVectorOffset, binaryVectorLen, arenaUsed)
 		}
 
 		node := &Node{

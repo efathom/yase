@@ -39,6 +39,7 @@ type Manager struct {
 	cols      map[string]*Collection
 	engines   map[string]*index.HybridEngine
 	embedders map[string]embedder.Embedder
+	deleting  map[string]struct{} // guards Delete+Create races while closing/removing on disk
 
 	store     Store
 	basePath  string
@@ -59,11 +60,30 @@ func NewManager(store Store, basePath string, globalCfg *config.Config, logger *
 		cols:      make(map[string]*Collection),
 		engines:   make(map[string]*index.HybridEngine),
 		embedders: make(map[string]embedder.Embedder),
+		deleting:  make(map[string]struct{}),
 		store:     store,
 		basePath:  basePath,
 		globalCfg: globalCfg,
 		logger:    logger,
 	}
+}
+
+func cloneCollection(c *Collection) *Collection {
+	if c == nil {
+		return nil
+	}
+	cp := *c
+	cp.Connectors = append([]string(nil), c.Connectors...)
+	cp.ShardIDs = append([]uint32(nil), c.ShardIDs...)
+	if c.Config.Embedder != nil {
+		e := *c.Config.Embedder
+		cp.Config.Embedder = &e
+	}
+	if c.Config.Chunking != nil {
+		ch := *c.Config.Chunking
+		cp.Config.Chunking = &ch
+	}
+	return &cp
 }
 
 // RestoreAll reloads persisted collections and opens their engines. If the
@@ -136,6 +156,9 @@ func (m *Manager) Create(ctx context.Context, tenantID, id, name string, cfg Col
 	if _, exists := m.cols[id]; exists {
 		return nil, fmt.Errorf("%w: %q", ErrAlreadyExists, id)
 	}
+	if _, deleting := m.deleting[id]; deleting {
+		return nil, fmt.Errorf("%w: %q is currently being deleted", ErrAlreadyExists, id)
+	}
 
 	// Enforce the configured collection limit.
 	maxCollections := 100
@@ -170,11 +193,19 @@ func (m *Manager) Create(ctx context.Context, tenantID, id, name string, cfg Col
 	c.Status = StatusReady
 	c.UpdatedAt = time.Now().UTC()
 	if err := m.store.Save(ctx, c); err != nil {
+		if eng := m.engines[id]; eng != nil {
+			_ = eng.Close()
+		}
+		delete(m.engines, id)
+		delete(m.embedders, id)
+		delete(m.cols, id)
+		_ = os.RemoveAll(filepath.Join(m.basePath, id))
+		_ = m.store.Delete(ctx, id)
 		return nil, fmt.Errorf("persist ready status: %w", err)
 	}
 
 	m.logger.Info("created collection", "id", id, "name", name, "tenant", tenantID)
-	return c, nil
+	return cloneCollection(c), nil
 }
 
 // accessible reports whether callerTenant may act on c.
@@ -229,18 +260,20 @@ func (m *Manager) Update(ctx context.Context, callerTenant, id, name, descriptio
 		return nil, fmt.Errorf("%w: %q", ErrNotFound, id)
 	}
 
+	updated := cloneCollection(c)
 	if name != "" {
-		c.Name = name
+		updated.Name = name
 	}
 	if description != "" {
-		c.Description = description
+		updated.Description = description
 	}
-	c.UpdatedAt = time.Now().UTC()
+	updated.UpdatedAt = time.Now().UTC()
 
-	if err := m.store.Save(ctx, c); err != nil {
+	if err := m.store.Save(ctx, updated); err != nil {
 		return nil, fmt.Errorf("persist update: %w", err)
 	}
-	return c, nil
+	m.cols[id] = updated
+	return cloneCollection(updated), nil
 }
 
 // Delete tears down a collection: closes the engine, removes data, and deletes
@@ -258,9 +291,10 @@ func (m *Manager) Delete(ctx context.Context, callerTenant, id string) error {
 		return fmt.Errorf("%w: %q", ErrNotFound, id)
 	}
 
-	c.Status = StatusDeleting
-	c.UpdatedAt = time.Now().UTC()
-	if err := m.store.Save(ctx, c); err != nil {
+	deleting := cloneCollection(c)
+	deleting.Status = StatusDeleting
+	deleting.UpdatedAt = time.Now().UTC()
+	if err := m.store.Save(ctx, deleting); err != nil {
 		m.mu.Unlock()
 		return fmt.Errorf("persist deleting status: %w", err)
 	}
@@ -268,9 +302,17 @@ func (m *Manager) Delete(ctx context.Context, callerTenant, id string) error {
 	delete(m.engines, id)
 	delete(m.embedders, id)
 	delete(m.cols, id)
+	m.deleting[id] = struct{}{}
 	// Closing waits for in-flight searches and removing data can be slow:
-	// do both without holding the manager lock, which every request takes.
+	// do both without holding the manager lock, while m.deleting[id] prevents
+	// a concurrent Create(id) from opening a new engine in the same directory.
 	m.mu.Unlock()
+
+	defer func() {
+		m.mu.Lock()
+		delete(m.deleting, id)
+		m.mu.Unlock()
+	}()
 
 	if eng != nil {
 		if err := eng.Close(); err != nil {
@@ -349,7 +391,9 @@ func (m *Manager) EnginesForTenant(callerTenant string, ids []string) map[string
 
 	for _, id := range ids {
 		c, ok := m.cols[id]
-		if !ok || !accessible(callerTenant, c) {
+		// Shared _default collection is searchable by any tenant (document-level
+		// _tenant filtering still isolates every tenant's documents).
+		if !ok || (id != DefaultCollectionID && !accessible(callerTenant, c)) {
 			continue
 		}
 		if eng, ok := m.engines[id]; ok {
@@ -374,9 +418,14 @@ func (m *Manager) BindConnector(ctx context.Context, callerTenant, collectionID,
 			return nil // already bound
 		}
 	}
-	c.Connectors = append(c.Connectors, connectorJobID)
-	c.UpdatedAt = time.Now().UTC()
-	return m.store.Save(ctx, c)
+	updated := cloneCollection(c)
+	updated.Connectors = append(updated.Connectors, connectorJobID)
+	updated.UpdatedAt = time.Now().UTC()
+	if err := m.store.Save(ctx, updated); err != nil {
+		return err
+	}
+	m.cols[collectionID] = updated
+	return nil
 }
 
 // UnbindConnector removes a connector job association from a collection.
@@ -389,15 +438,20 @@ func (m *Manager) UnbindConnector(ctx context.Context, callerTenant, collectionI
 		return fmt.Errorf("%w: %q", ErrNotFound, collectionID)
 	}
 
-	filtered := c.Connectors[:0]
+	updated := cloneCollection(c)
+	filtered := make([]string, 0, len(c.Connectors))
 	for _, id := range c.Connectors {
 		if id != connectorJobID {
 			filtered = append(filtered, id)
 		}
 	}
-	c.Connectors = filtered
-	c.UpdatedAt = time.Now().UTC()
-	return m.store.Save(ctx, c)
+	updated.Connectors = filtered
+	updated.UpdatedAt = time.Now().UTC()
+	if err := m.store.Save(ctx, updated); err != nil {
+		return err
+	}
+	m.cols[collectionID] = updated
+	return nil
 }
 
 // Close shuts down all engines gracefully.
@@ -446,8 +500,7 @@ func (m *Manager) openCollection(c *Collection) error {
 	if err != nil {
 		return fmt.Errorf("open hybrid engine: %w", err)
 	}
-	eng.Reranker = m.reranker
-	eng.RerankerCandidates = m.rerankerCandidates
+	eng.SetReranker(m.reranker, m.rerankerCandidates)
 	if m.globalCfg != nil {
 		eng.Probes = m.globalCfg.Index.ANNProbes
 	}
@@ -510,8 +563,7 @@ func (m *Manager) SetReranker(r reranker.Reranker, candidates int) {
 	defer m.mu.Unlock()
 	m.reranker, m.rerankerCandidates = r, candidates
 	for _, eng := range m.engines {
-		eng.Reranker = r
-		eng.RerankerCandidates = candidates
+		eng.SetReranker(r, candidates)
 	}
 }
 

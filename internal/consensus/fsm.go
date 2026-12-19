@@ -111,29 +111,73 @@ func (cs *ClusterState) Apply(log *raft.Log) interface{} {
 
 	switch cmd.Type {
 	case CmdRegisterNode:
+		if cmd.RegisterNode == nil {
+			return fmt.Errorf("nil RegisterNode payload")
+		}
 		n := cmd.RegisterNode
-		cs.Nodes[n.ID] = &NodeInfo{
-			ID:       n.ID,
-			Address:  n.Address,
-			HTTPAddr: n.HTTPAddr,
-			State:    NodeActive,
-			JoinedAt: now,
+		if existing, ok := cs.Nodes[n.ID]; ok {
+			existing.Address = n.Address
+			existing.HTTPAddr = n.HTTPAddr
+			existing.State = NodeActive
+		} else {
+			cs.Nodes[n.ID] = &NodeInfo{
+				ID:       n.ID,
+				Address:  n.Address,
+				HTTPAddr: n.HTTPAddr,
+				State:    NodeActive,
+				JoinedAt: now,
+			}
 		}
 
 	case CmdRemoveNode:
+		if cmd.RemoveNode == nil {
+			return fmt.Errorf("nil RemoveNode payload")
+		}
 		n := cmd.RemoveNode
 		if node, ok := cs.Nodes[n.ID]; ok {
 			node.State = NodeDead
+			node.Shards = nil
+		}
+		// Atomically prune the removed node from every shard's replica list.
+		for _, shard := range cs.Shards {
+			filtered := shard.Replicas[:0]
+			removed := false
+			for _, rep := range shard.Replicas {
+				if rep == n.ID {
+					removed = true
+					continue
+				}
+				filtered = append(filtered, rep)
+			}
+			if removed {
+				shard.Replicas = append([]string(nil), filtered...)
+				shard.Version++
+			}
 		}
 
 	case CmdAssignShard:
+		if cmd.AssignShard == nil {
+			return fmt.Errorf("nil AssignShard payload")
+		}
 		s := cmd.AssignShard
 		shard, ok := cs.Shards[s.ShardID]
 		if !ok {
 			shard = &ShardInfo{ID: s.ShardID, State: ShardReady}
 			cs.Shards[s.ShardID] = shard
 		}
-		shard.Replicas = s.Replicas
+		newRepSet := make(map[string]bool, len(s.Replicas))
+		for _, nodeID := range s.Replicas {
+			newRepSet[nodeID] = true
+		}
+		// Remove shard from displaced nodes.
+		for _, oldID := range shard.Replicas {
+			if !newRepSet[oldID] {
+				if node, ok := cs.Nodes[oldID]; ok {
+					node.Shards = removeUint32(node.Shards, s.ShardID)
+				}
+			}
+		}
+		shard.Replicas = append([]string(nil), s.Replicas...)
 		shard.Version++
 
 		// Update node → shard mappings
@@ -146,6 +190,9 @@ func (cs *ClusterState) Apply(log *raft.Log) interface{} {
 		}
 
 	case CmdAddReplica:
+		if cmd.AddReplica == nil {
+			return fmt.Errorf("nil AddReplica payload")
+		}
 		ar := cmd.AddReplica
 		shard, ok := cs.Shards[ar.ShardID]
 		if !ok {
@@ -168,18 +215,34 @@ func (cs *ClusterState) Apply(log *raft.Log) interface{} {
 		}
 
 	case CmdUpdateAlias:
+		if cmd.UpdateAlias == nil {
+			return fmt.Errorf("nil UpdateAlias payload")
+		}
 		a := cmd.UpdateAlias
+		var filtersCopy map[string]string
+		if len(a.Filters) > 0 {
+			filtersCopy = make(map[string]string, len(a.Filters))
+			for k, v := range a.Filters {
+				filtersCopy[k] = v
+			}
+		}
 		cs.Aliases[a.Name] = &AliasInfo{
 			Name:      a.Name,
-			ShardIDs:  a.ShardIDs,
-			Filters:   a.Filters,
+			ShardIDs:  append([]uint32(nil), a.ShardIDs...),
+			Filters:   filtersCopy,
 			UpdatedAt: now,
 		}
 
 	case CmdRemoveAlias:
+		if cmd.RemoveAlias == nil {
+			return fmt.Errorf("nil RemoveAlias payload")
+		}
 		delete(cs.Aliases, cmd.RemoveAlias.Name)
 
 	case CmdCreateCollection:
+		if cmd.CreateCollection == nil {
+			return fmt.Errorf("nil CreateCollection payload")
+		}
 		c := cmd.CreateCollection
 		cs.Collections[c.ID] = &CollectionInfo{
 			ID:        c.ID,
@@ -192,6 +255,9 @@ func (cs *ClusterState) Apply(log *raft.Log) interface{} {
 		}
 
 	case CmdUpdateCollection:
+		if cmd.UpdateCollection == nil {
+			return fmt.Errorf("nil UpdateCollection payload")
+		}
 		u := cmd.UpdateCollection
 		col, ok := cs.Collections[u.ID]
 		if ok {
@@ -202,7 +268,7 @@ func (cs *ClusterState) Apply(log *raft.Log) interface{} {
 				col.Config = *u.Config
 			}
 			if u.ShardIDs != nil {
-				col.ShardIDs = u.ShardIDs
+				col.ShardIDs = append([]uint32(nil), u.ShardIDs...)
 			}
 			if u.Status != "" {
 				col.Status = u.Status
@@ -211,6 +277,9 @@ func (cs *ClusterState) Apply(log *raft.Log) interface{} {
 		}
 
 	case CmdDeleteCollection:
+		if cmd.DeleteCollection == nil {
+			return fmt.Errorf("nil DeleteCollection payload")
+		}
 		delete(cs.Collections, cmd.DeleteCollection.ID)
 
 	default:
@@ -271,7 +340,14 @@ func (cs *ClusterState) Restore(rc io.ReadCloser) error {
 	return nil
 }
 
-// GetNode returns a copy of the node info (thread-safe read).
+// Summary returns a consistent snapshot of node count, shard count, and version.
+func (cs *ClusterState) Summary() (nodes, shards int, version uint64) {
+	cs.mu.RLock()
+	defer cs.mu.RUnlock()
+	return len(cs.Nodes), len(cs.Shards), cs.Version
+}
+
+// GetNode returns a deep copy of the node info (thread-safe read).
 func (cs *ClusterState) GetNode(id string) (*NodeInfo, bool) {
 	cs.mu.RLock()
 	defer cs.mu.RUnlock()
@@ -280,10 +356,11 @@ func (cs *ClusterState) GetNode(id string) (*NodeInfo, bool) {
 		return nil, false
 	}
 	cp := *n
+	cp.Shards = append([]uint32(nil), n.Shards...)
 	return &cp, true
 }
 
-// GetShard returns a copy of the shard info (thread-safe read).
+// GetShard returns a deep copy of the shard info (thread-safe read).
 func (cs *ClusterState) GetShard(id uint32) (*ShardInfo, bool) {
 	cs.mu.RLock()
 	defer cs.mu.RUnlock()
@@ -292,10 +369,11 @@ func (cs *ClusterState) GetShard(id uint32) (*ShardInfo, bool) {
 		return nil, false
 	}
 	cp := *s
+	cp.Replicas = append([]string(nil), s.Replicas...)
 	return &cp, true
 }
 
-// GetAlias returns a copy of the alias info (thread-safe read).
+// GetAlias returns a deep copy of the alias info (thread-safe read).
 func (cs *ClusterState) GetAlias(name string) (*AliasInfo, bool) {
 	cs.mu.RLock()
 	defer cs.mu.RUnlock()
@@ -304,10 +382,31 @@ func (cs *ClusterState) GetAlias(name string) (*AliasInfo, bool) {
 		return nil, false
 	}
 	cp := *a
+	cp.ShardIDs = append([]uint32(nil), a.ShardIDs...)
+	if a.Filters != nil {
+		cp.Filters = make(map[string]string, len(a.Filters))
+		for k, v := range a.Filters {
+			cp.Filters[k] = v
+		}
+	}
 	return &cp, true
 }
 
-// GetCollection returns a copy of the collection info (thread-safe read).
+func cloneCollectionInfo(c *CollectionInfo) *CollectionInfo {
+	cp := *c
+	cp.ShardIDs = append([]uint32(nil), c.ShardIDs...)
+	if c.Config.Embedder != nil {
+		e := *c.Config.Embedder
+		cp.Config.Embedder = &e
+	}
+	if c.Config.Chunking != nil {
+		ch := *c.Config.Chunking
+		cp.Config.Chunking = &ch
+	}
+	return &cp
+}
+
+// GetCollection returns a deep copy of the collection info (thread-safe read).
 func (cs *ClusterState) GetCollection(id string) (*CollectionInfo, bool) {
 	cs.mu.RLock()
 	defer cs.mu.RUnlock()
@@ -315,20 +414,28 @@ func (cs *ClusterState) GetCollection(id string) (*CollectionInfo, bool) {
 	if !ok {
 		return nil, false
 	}
-	cp := *c
-	return &cp, true
+	return cloneCollectionInfo(c), true
 }
 
-// ListCollections returns copies of all collection infos (thread-safe read).
+// ListCollections returns deep copies of all collection infos (thread-safe read).
 func (cs *ClusterState) ListCollections() []*CollectionInfo {
 	cs.mu.RLock()
 	defer cs.mu.RUnlock()
 	result := make([]*CollectionInfo, 0, len(cs.Collections))
 	for _, c := range cs.Collections {
-		cp := *c
-		result = append(result, &cp)
+		result = append(result, cloneCollectionInfo(c))
 	}
 	return result
+}
+
+func removeUint32(s []uint32, target uint32) []uint32 {
+	out := s[:0]
+	for _, v := range s {
+		if v != target {
+			out = append(out, v)
+		}
+	}
+	return out
 }
 
 // NodeCount returns the number of registered nodes.

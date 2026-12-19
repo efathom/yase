@@ -110,7 +110,6 @@ func main() {
 		defer auditLog.Close()
 	}
 	mux := http.NewServeMux()
-	handler.RegisterRoutes(mux)
 
 	// Build the HTTP middleware chain. gateway.Chain owns the ordering — the
 	// rate limiter has to run after auth to see the tenant.
@@ -132,10 +131,12 @@ func main() {
 			opts.Authenticator = authn
 		}
 	}
-	// Registered after SetAuthEnabled so the routes carry their scope checks.
+	// Registered after SetAuthEnabled so all routes carry their scope checks.
+	handler.RegisterRoutes(mux)
 	collectionHandler.RegisterRoutes(mux)
 
 	if rl := app.RateLimiter(cfg); rl != nil {
+		defer rl.Close()
 		opts.RateLimiter = rl
 	}
 

@@ -7,33 +7,64 @@ import (
 )
 
 // SpellChecker provides "did you mean" suggestions using a term frequency
-// dictionary built from indexed content and Levenshtein distance.
+// dictionary built from indexed content and rune-aware Levenshtein distance.
+// Terms can be partitioned by tenant via AddTermsForTenant / SuggestForTenant.
 type SpellChecker struct {
-	mu    sync.RWMutex
-	terms map[string]int // term → frequency
+	mu         sync.RWMutex
+	terms      map[string]int            // default / global partition
+	partitions map[string]map[string]int // tenant → term → frequency
 }
 
 // NewSpellChecker creates an empty spell checker.
 func NewSpellChecker() *SpellChecker {
-	return &SpellChecker{terms: make(map[string]int)}
+	return &SpellChecker{
+		terms:      make(map[string]int),
+		partitions: make(map[string]map[string]int),
+	}
 }
 
-// AddTerms indexes terms from document content into the dictionary.
+// AddTerms indexes terms from document content into the default dictionary.
 func (sc *SpellChecker) AddTerms(text string) {
+	sc.AddTermsForTenant("", text)
+}
+
+// AddTermsForTenant indexes terms scoped to a tenant partition ("" = default).
+func (sc *SpellChecker) AddTermsForTenant(tenant, text string) {
 	sc.mu.Lock()
 	defer sc.mu.Unlock()
+	dict := sc.terms
+	if tenant != "" {
+		dict = sc.partitions[tenant]
+		if dict == nil {
+			dict = make(map[string]int)
+			sc.partitions[tenant] = dict
+		}
+	}
 	for _, word := range tokenize(strings.ToLower(text)) {
-		if len(word) >= 2 {
-			sc.terms[word]++
+		if len([]rune(word)) >= 2 {
+			dict[word]++
 		}
 	}
 }
 
-// Suggest returns a corrected query if the original terms appear to be misspelled.
-// Returns empty string if the query looks correct (all terms found in dictionary).
+// Suggest returns a corrected query using the default dictionary.
 func (sc *SpellChecker) Suggest(query string) string {
+	return sc.SuggestForTenant("", query)
+}
+
+// SuggestForTenant returns a corrected query scoped strictly to the tenant's
+// partition (or the default partition when tenant == "").
+func (sc *SpellChecker) SuggestForTenant(tenant, query string) string {
 	sc.mu.RLock()
 	defer sc.mu.RUnlock()
+
+	dict := sc.terms
+	if tenant != "" {
+		dict = sc.partitions[tenant]
+		if len(dict) == 0 {
+			return ""
+		}
+	}
 
 	words := tokenize(strings.ToLower(query))
 	if len(words) == 0 {
@@ -44,13 +75,13 @@ func (sc *SpellChecker) Suggest(query string) string {
 	corrected := make([]string, len(words))
 
 	for i, word := range words {
-		if _, found := sc.terms[word]; found {
+		if _, found := dict[word]; found {
 			corrected[i] = word
 			continue
 		}
 
-		// Find closest term by Levenshtein distance
-		best := findClosest(word, sc.terms, 2) // max edit distance 2
+		// Find closest term by rune-based Levenshtein distance
+		best := findClosest(word, dict, 2) // max edit distance 2
 		if best != "" {
 			corrected[i] = best
 			anyCorrection = true
@@ -65,7 +96,7 @@ func (sc *SpellChecker) Suggest(query string) string {
 	return strings.Join(corrected, " ")
 }
 
-// Len returns the dictionary size.
+// Len returns the default dictionary size.
 func (sc *SpellChecker) Len() int {
 	sc.mu.RLock()
 	defer sc.mu.RUnlock()
@@ -80,16 +111,17 @@ func findClosest(word string, terms map[string]int, maxDist int) string {
 		freq int
 	}
 
+	wordRunes := []rune(word)
 	var candidates []candidate
 
 	for term, freq := range terms {
-		// Quick length check to skip obvious non-matches
-		lenDiff := len(term) - len(word)
+		termRunes := []rune(term)
+		lenDiff := len(termRunes) - len(wordRunes)
 		if lenDiff > maxDist || lenDiff < -maxDist {
 			continue
 		}
 
-		dist := levenshtein(word, term)
+		dist := levenshteinRunes(wordRunes, termRunes)
 		if dist <= maxDist && dist > 0 {
 			candidates = append(candidates, candidate{term: term, dist: dist, freq: freq})
 		}
@@ -110,8 +142,8 @@ func findClosest(word string, terms map[string]int, maxDist int) string {
 	return candidates[0].term
 }
 
-// levenshtein computes the edit distance between two strings.
-func levenshtein(a, b string) int {
+// levenshteinRunes computes the rune-based edit distance between two rune slices.
+func levenshteinRunes(a, b []rune) int {
 	la, lb := len(a), len(b)
 	if la == 0 {
 		return lb

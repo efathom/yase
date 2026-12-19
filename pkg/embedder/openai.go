@@ -9,6 +9,7 @@ import (
 	"math"
 	"math/rand"
 	"net/http"
+	"strings"
 	"time"
 )
 
@@ -27,7 +28,7 @@ type OpenAIOption func(*OpenAIEmbedder)
 
 // WithBaseURL overrides the default OpenAI API base URL (useful for testing).
 func WithBaseURL(url string) OpenAIOption {
-	return func(o *OpenAIEmbedder) { o.baseURL = url }
+	return func(o *OpenAIEmbedder) { o.baseURL = strings.TrimRight(url, "/") }
 }
 
 // WithHTTPClient overrides the default HTTP client.
@@ -37,7 +38,11 @@ func WithHTTPClient(c *http.Client) OpenAIOption {
 
 // WithMaxBatch overrides the maximum number of texts per API call (default 2048).
 func WithMaxBatch(n int) OpenAIOption {
-	return func(o *OpenAIEmbedder) { o.maxBatch = n }
+	return func(o *OpenAIEmbedder) {
+		if n > 0 {
+			o.maxBatch = n
+		}
+	}
 }
 
 // NewOpenAIEmbedder creates an OpenAI embeddings client.
@@ -99,8 +104,18 @@ func (o *OpenAIEmbedder) EmbedBatch(ctx context.Context, texts []string) ([][]fl
 		if err != nil {
 			return nil, fmt.Errorf("batch [%d:%d]: %w", start, end, err)
 		}
-
+		if len(vecs) != len(batch) {
+			return nil, fmt.Errorf("batch [%d:%d]: embedder returned %d vectors for %d inputs", start, end, len(vecs), len(batch))
+		}
+		seen := make([]bool, len(batch))
 		for _, v := range vecs {
+			if v.index < 0 || v.index >= len(batch) {
+				return nil, fmt.Errorf("batch [%d:%d]: embedding index %d out of range [0,%d)", start, end, v.index, len(batch))
+			}
+			if seen[v.index] {
+				return nil, fmt.Errorf("batch [%d:%d]: duplicate embedding index %d", start, end, v.index)
+			}
+			seen[v.index] = true
 			result[start+v.index] = v.embedding
 		}
 	}
@@ -141,15 +156,22 @@ func (o *OpenAIEmbedder) callAPI(ctx context.Context, texts []string) ([]indexed
 
 		resp, err := o.httpClient.Do(req)
 		if err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			lastErr = err
 			continue
 		}
 
-		respBody, err := io.ReadAll(resp.Body)
+		const maxEmbedRespBytes = 64 << 20 // 64 MiB cap
+		respBody, err := io.ReadAll(io.LimitReader(resp.Body, maxEmbedRespBytes+1))
 		resp.Body.Close()
 		if err != nil {
 			lastErr = fmt.Errorf("read body: %w", err)
 			continue
+		}
+		if len(respBody) > maxEmbedRespBytes {
+			return nil, fmt.Errorf("embedding response exceeded %d bytes", maxEmbedRespBytes)
 		}
 
 		if resp.StatusCode == 429 || resp.StatusCode >= 500 {

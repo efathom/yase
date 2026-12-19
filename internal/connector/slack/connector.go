@@ -7,6 +7,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -133,10 +135,14 @@ func (c *Connector) listPublicChannels(ctx context.Context) ([]string, error) {
 	cursor := ""
 
 	for {
-		path := fmt.Sprintf("/conversations.list?types=public_channel&limit=%d&exclude_archived=true", c.config.PageSize)
+		params := url.Values{}
+		params.Set("types", "public_channel")
+		params.Set("limit", strconv.Itoa(c.config.PageSize))
+		params.Set("exclude_archived", "true")
 		if cursor != "" {
-			path += "&cursor=" + cursor
+			params.Set("cursor", cursor)
 		}
+		path := "/conversations.list?" + params.Encode()
 
 		_, body, err := c.http.DoRequest(ctx, "GET", path, nil)
 		if err != nil {
@@ -153,7 +159,9 @@ func (c *Connector) listPublicChannels(ctx context.Context) ([]string, error) {
 				NextCursor string `json:"next_cursor"`
 			} `json:"response_metadata"`
 		}
-		_ = json.Unmarshal(body, &resp)
+		if err := json.Unmarshal(body, &resp); err != nil {
+			return nil, fmt.Errorf("parse conversations.list: %w", err)
+		}
 		if !resp.OK {
 			return nil, fmt.Errorf("conversations.list: %s", resp.Error)
 		}
@@ -189,17 +197,20 @@ func (c *Connector) readChannelHistory(ctx context.Context, channelID string, st
 	var latestTS string
 
 	for {
-		path := fmt.Sprintf("/conversations.history?channel=%s&limit=%d", channelID, c.config.PageSize)
+		params := url.Values{}
+		params.Set("channel", channelID)
+		params.Set("limit", strconv.Itoa(c.config.PageSize))
 		if oldest != "" {
-			path += "&oldest=" + oldest
+			params.Set("oldest", oldest)
 		}
 		if cursor != "" {
-			path += "&cursor=" + cursor
+			params.Set("cursor", cursor)
 		}
+		path := "/conversations.history?" + params.Encode()
 
 		_, body, err := c.http.DoRequest(ctx, "GET", path, nil)
 		if err != nil {
-			errs <- fmt.Errorf("channel %s history: %w", channelID, err)
+			connector.SendError(ctx, errs, fmt.Errorf("channel %s history: %w", channelID, err))
 			return
 		}
 
@@ -210,7 +221,10 @@ func (c *Connector) readChannelHistory(ctx context.Context, channelID string, st
 				NextCursor string `json:"next_cursor"`
 			} `json:"response_metadata"`
 		}
-		_ = json.Unmarshal(body, &resp)
+		if err := json.Unmarshal(body, &resp); err != nil {
+			connector.SendError(ctx, errs, fmt.Errorf("parse conversations.history %s: %w", channelID, err))
+			return
+		}
 		if !resp.OK {
 			errs <- fmt.Errorf("conversations.history %s: %s", channelID, resp.Error)
 			return

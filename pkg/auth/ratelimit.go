@@ -51,6 +51,14 @@ func (rl *RateLimiter) WithRedis(c redis.UniversalClient) *RateLimiter {
 	return rl
 }
 
+// Close releases any underlying Redis client held by the limiter.
+func (rl *RateLimiter) Close() error {
+	if rl.redis != nil {
+		return rl.redis.Close()
+	}
+	return nil
+}
+
 // limitFor returns the configured rate for tenant/scope.
 func (rl *RateLimiter) limitFor(tenantID, scope string) float64 {
 	var qps float64
@@ -127,7 +135,11 @@ func (rl *RateLimiter) getLimiter(tenantID, scope string) *rate.Limiter {
 		}
 	}
 
-	limiter := rate.NewLimiter(rate.Limit(qps), int(qps))
+	burst := int(math.Ceil(qps))
+	if burst < 1 {
+		burst = 1
+	}
+	limiter := rate.NewLimiter(rate.Limit(qps), burst)
 	rl.limiters[key] = limiter
 	return limiter
 }
@@ -137,20 +149,22 @@ func (rl *RateLimiter) getLimiter(tenantID, scope string) *rate.Limiter {
 func (rl *RateLimiter) HTTPMiddleware(scope string) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if !rl.config.Enabled {
+			if !rl.config.Enabled || r.URL.Path == "/health" || r.URL.Path == "/ready" {
 				next.ServeHTTP(w, r)
 				return
 			}
 
 			ac := FromContext(r.Context())
 			tenantID := "default"
-			if ac != nil {
+			if ac != nil && ac.TenantID != "" {
 				tenantID = ac.TenantID
 			}
 
 			if !rl.Allow(r.Context(), tenantID, scope) {
+				w.Header().Set("Content-Type", "application/json")
 				w.Header().Set("Retry-After", "1")
-				http.Error(w, `{"error":"rate limit exceeded"}`, http.StatusTooManyRequests)
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = w.Write([]byte(`{"error":"rate limit exceeded"}`))
 				return
 			}
 

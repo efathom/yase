@@ -126,26 +126,38 @@ func (c *Connector) readPages(ctx context.Context, stream connector.ConfiguredSt
 
 	// Read once per space, tracking the maximum cursor across all spaces so a
 	// shared state key is not overwritten mid-loop (which would skip data).
+	hadError := false
 	if len(c.config.SpaceKeys) > 0 {
 		for _, spaceKey := range c.config.SpaceKeys {
 			spaceID, err := c.resolveSpaceID(ctx, spaceKey)
 			if err != nil {
-				errs <- err
+				hadError = true
+				connector.SendError(ctx, errs, err)
 				continue
 			}
-			latest, err := c.fetchPagesWithCursor(ctx, path+"&space-id="+spaceID, incrementalSince, stream.Name, records, errs)
-			if err == nil && latest > maxModified {
+			latest, err := c.fetchPagesWithCursor(ctx, path+"&space-id="+url.QueryEscape(spaceID), incrementalSince, stream.Name, records, errs)
+			if err != nil {
+				hadError = true
+				connector.SendError(ctx, errs, err)
+				continue
+			}
+			if latest > maxModified {
 				maxModified = latest
 			}
 		}
 	} else {
 		latest, err := c.fetchPagesWithCursor(ctx, path, incrementalSince, stream.Name, records, errs)
-		if err == nil && latest > maxModified {
+		if err != nil {
+			hadError = true
+			connector.SendError(ctx, errs, err)
+		} else if latest > maxModified {
 			maxModified = latest
 		}
 	}
 
-	c.saveCursor(stream, state, maxModified)
+	if !hadError {
+		c.saveCursor(stream, state, maxModified)
+	}
 }
 
 func (c *Connector) readCursor(stream connector.ConfiguredStream, state *connector.SyncState) string {
@@ -211,7 +223,7 @@ func (c *Connector) fetchPagesWithCursor(ctx context.Context, path string, incre
 		for _, page := range resp.Results {
 			// Skip pages not modified since the last sync (strict <, so
 			// same-second updates are re-fetched and idempotently overwritten).
-			if incrementalSince != "" && page.Version.CreatedAt <= incrementalSince {
+			if incrementalSince != "" && page.Version.CreatedAt < incrementalSince {
 				continue
 			}
 

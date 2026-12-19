@@ -74,7 +74,19 @@ func NewSyncState() *SyncState {
 	return &SyncState{StreamStates: make(map[string]json.RawMessage)}
 }
 
-// GetStreamState returns the cursor for a specific stream.
+// SendError sends an error to the error channel, aborting if ctx is done so
+// connectors never deadlock when a caller stops draining errs.
+func SendError(ctx context.Context, errs chan<- error, err error) {
+	if err == nil {
+		return
+	}
+	select {
+	case errs <- err:
+	case <-ctx.Done():
+	}
+}
+
+// GetStreamState returns a defensive copy of the cursor for a specific stream.
 func (s *SyncState) GetStreamState(stream string) json.RawMessage {
 	if s == nil {
 		return nil
@@ -84,17 +96,70 @@ func (s *SyncState) GetStreamState(stream string) json.RawMessage {
 	if s.StreamStates == nil {
 		return nil
 	}
-	return s.StreamStates[stream]
+	raw := s.StreamStates[stream]
+	if raw == nil {
+		return nil
+	}
+	return append(json.RawMessage(nil), raw...)
 }
 
-// SetStreamState stores the cursor for a specific stream.
+// SetStreamState stores the cursor for a specific stream. Safe on a nil receiver.
 func (s *SyncState) SetStreamState(stream string, state json.RawMessage) {
+	if s == nil {
+		return
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.StreamStates == nil {
 		s.StreamStates = make(map[string]json.RawMessage)
 	}
-	s.StreamStates[stream] = state
+	s.StreamStates[stream] = append(json.RawMessage(nil), state...)
+}
+
+// Clone returns a deep copy of SyncState so a sync attempt can mutate state
+// without corrupting the last durable state if the sink fails.
+func (s *SyncState) Clone() *SyncState {
+	if s == nil {
+		return NewSyncState()
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cp := make(map[string]json.RawMessage, len(s.StreamStates))
+	for k, v := range s.StreamStates {
+		cp[k] = append(json.RawMessage(nil), v...)
+	}
+	return &SyncState{StreamStates: cp}
+}
+
+// MarshalJSON locks SyncState while serializing StreamStates.
+func (s *SyncState) MarshalJSON() ([]byte, error) {
+	if s == nil {
+		return []byte("null"), nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	type alias struct {
+		StreamStates map[string]json.RawMessage `json:"stream_states"`
+	}
+	return json.Marshal(alias{StreamStates: s.StreamStates})
+}
+
+// UnmarshalJSON locks SyncState while deserializing StreamStates.
+func (s *SyncState) UnmarshalJSON(data []byte) error {
+	type alias struct {
+		StreamStates map[string]json.RawMessage `json:"stream_states"`
+	}
+	var a alias
+	if err := json.Unmarshal(data, &a); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if a.StreamStates == nil {
+		a.StreamStates = make(map[string]json.RawMessage)
+	}
+	s.StreamStates = a.StreamStates
+	return nil
 }
 
 // ConnectorSpec describes a connector's configuration requirements.

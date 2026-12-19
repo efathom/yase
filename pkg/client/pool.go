@@ -2,13 +2,16 @@ package client
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync/atomic"
 	"time"
 
 	"github.com/sony/gobreaker/v2"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 )
 
 // ConnectionPool manages a round-robin pool of gRPC connections with
@@ -17,6 +20,7 @@ type ConnectionPool struct {
 	conns   []*grpc.ClientConn
 	counter atomic.Uint64
 	cb      *gobreaker.CircuitBreaker[any]
+	closed  atomic.Bool
 }
 
 // NewConnectionPool creates N gRPC connections to the target address
@@ -48,6 +52,23 @@ func NewConnectionPool(target string, poolSize int, opts ...grpc.DialOption) (*C
 		MaxRequests: 3,
 		Interval:    10 * time.Second,
 		Timeout:     30 * time.Second,
+		IsSuccessful: func(err error) bool {
+			if err == nil {
+				return true
+			}
+			// Client/application errors and caller cancellation must not trip
+			// the pool-wide circuit breaker for healthy callers.
+			if errors.Is(err, context.Canceled) {
+				return true
+			}
+			switch status.Code(err) {
+			case codes.InvalidArgument, codes.NotFound, codes.AlreadyExists,
+				codes.PermissionDenied, codes.Unauthenticated, codes.FailedPrecondition,
+				codes.OutOfRange, codes.Canceled:
+				return true
+			}
+			return false
+		},
 		ReadyToTrip: func(counts gobreaker.Counts) bool {
 			if counts.Requests < 10 {
 				return false
@@ -72,17 +93,27 @@ func (p *ConnectionPool) Get() *grpc.ClientConn {
 // Execute runs fn against a round-robin connection, wrapped
 // in the circuit breaker with a 5-second timeout.
 func (p *ConnectionPool) Execute(ctx context.Context, fn func(ctx context.Context, conn *grpc.ClientConn) error) error {
+	if p.closed.Load() {
+		return errors.New("connection pool closed")
+	}
 	_, err := p.cb.Execute(func() (any, error) {
-		timeoutCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		defer cancel()
+		execCtx := ctx
+		if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+			var cancel context.CancelFunc
+			execCtx, cancel = context.WithTimeout(ctx, 5*time.Second)
+			defer cancel()
+		}
 		conn := p.Get()
-		return nil, fn(timeoutCtx, conn)
+		return nil, fn(execCtx, conn)
 	})
 	return err
 }
 
 // Close shuts down all connections in the pool.
 func (p *ConnectionPool) Close() error {
+	if !p.closed.CompareAndSwap(false, true) {
+		return nil
+	}
 	var firstErr error
 	for _, cc := range p.conns {
 		if err := cc.Close(); err != nil && firstErr == nil {

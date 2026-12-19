@@ -4,11 +4,15 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"io"
-	"os"
 	"strings"
 
 	"github.com/ledongthuc/pdf"
+)
+
+const (
+	maxPDFInputBytes  = 50 << 20 // 50 MiB input limit
+	maxPDFPages       = 2000     // max pages parsed per document
+	maxPDFOutputBytes = 10 << 20 // 10 MiB extracted text cap
 )
 
 // NativePDFParser extracts text from PDFs using a pure Go library.
@@ -22,31 +26,36 @@ func NewNativePDFParser() *NativePDFParser {
 	return &NativePDFParser{}
 }
 
-func (p *NativePDFParser) Parse(_ context.Context, content []byte, _ string) (*ParseResult, error) {
-	// ledongthuc/pdf requires a ReadSeeker, so write to temp file
-	tmp, err := os.CreateTemp("", "yase-pdf-*.pdf")
-	if err != nil {
-		return nil, fmt.Errorf("create temp: %w", err)
+func (p *NativePDFParser) Parse(ctx context.Context, content []byte, _ string) (result *ParseResult, err error) {
+	if len(content) > maxPDFInputBytes {
+		return nil, fmt.Errorf("pdf input exceeds limit (%d > %d bytes)", len(content), maxPDFInputBytes)
 	}
-	tmpPath := tmp.Name()
-	defer func() { _ = os.Remove(tmpPath) }()
 
-	if _, err := io.Copy(tmp, bytes.NewReader(content)); err != nil {
-		tmp.Close()
-		return nil, fmt.Errorf("write temp: %w", err)
-	}
-	tmp.Close()
+	// ledongthuc/pdf can panic on malformed or adversarial PDFs; convert any
+	// panic into an error so a single document cannot crash the process.
+	defer func() {
+		if r := recover(); r != nil {
+			result = nil
+			err = fmt.Errorf("pdf parser panic: %v", r)
+		}
+	}()
 
-	f, reader, err := pdf.Open(tmpPath)
+	reader, err := pdf.NewReader(bytes.NewReader(content), int64(len(content)))
 	if err != nil {
 		return nil, fmt.Errorf("pdf open: %w", err)
 	}
-	defer f.Close()
 
 	var sb strings.Builder
 	pageCount := reader.NumPage()
+	limitPages := pageCount
+	if limitPages > maxPDFPages {
+		limitPages = maxPDFPages
+	}
 
-	for i := 1; i <= pageCount; i++ {
+	for i := 1; i <= limitPages; i++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		page := reader.Page(i)
 		if page.V.IsNull() {
 			continue
@@ -59,6 +68,14 @@ func (p *NativePDFParser) Parse(_ context.Context, content []byte, _ string) (*P
 		if trimmed != "" {
 			if sb.Len() > 0 {
 				sb.WriteString("\n\n")
+			}
+			remaining := maxPDFOutputBytes - sb.Len()
+			if remaining <= 0 {
+				break
+			}
+			if len(trimmed) > remaining {
+				sb.WriteString(trimmed[:remaining])
+				break
 			}
 			sb.WriteString(trimmed)
 		}

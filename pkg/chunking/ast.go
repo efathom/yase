@@ -1,3 +1,5 @@
+//go:build cgo
+
 package chunking
 
 import (
@@ -15,11 +17,13 @@ func ASTChunker(code []byte, lang *sitter.Language) []string {
 	}
 
 	parser := sitter.NewParser()
+	defer parser.Close()
 	parser.SetLanguage(lang)
 	tree, err := parser.ParseCtx(context.Background(), nil, code)
 	if err != nil || tree == nil {
 		return nil
 	}
+	defer tree.Close()
 	root := tree.RootNode()
 	if root == nil {
 		return nil

@@ -154,6 +154,9 @@ func (c *Config) Validate() error {
 		if c.TLS.KeyPath == "" {
 			errs = append(errs, fmt.Errorf("tls.key_path: required when TLS enabled"))
 		}
+		if c.TLS.ClientAuth && c.TLS.CAPath == "" {
+			errs = append(errs, fmt.Errorf("tls.ca_path: required when tls.client_auth is enabled"))
+		}
 	}
 
 	// Auth
@@ -163,12 +166,20 @@ func (c *Config) Validate() error {
 			if len(c.Auth.APIKeys) == 0 {
 				errs = append(errs, fmt.Errorf("auth.api_keys: at least one API key required when method=api_key"))
 			}
+			for i, k := range c.Auth.APIKeys {
+				if k.Key == "" {
+					errs = append(errs, fmt.Errorf("auth.api_keys[%d].key: must not be empty", i))
+				}
+			}
 		case "jwt":
 			if c.Auth.JWT.Secret == "" && c.Auth.JWT.PublicKeyPath == "" && c.Auth.JWT.JWKSURL == "" {
 				errs = append(errs, fmt.Errorf("auth.jwt: one of secret, public_key_path or jwks_url is required when method=jwt"))
 			}
+			if c.Auth.JWT.Secret != "" && len(c.Auth.JWT.Secret) < 16 {
+				errs = append(errs, fmt.Errorf("auth.jwt.secret: must be at least 16 characters"))
+			}
 		case "none", "":
-			// ok
+			errs = append(errs, fmt.Errorf("auth.method: must be \"api_key\" or \"jwt\" when auth.enabled is true"))
 		default:
 			errs = append(errs, fmt.Errorf("auth.method: unknown method %q", c.Auth.Method))
 		}
