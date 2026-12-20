@@ -31,7 +31,7 @@ func TestJiraConnectorE2E(t *testing.T) {
 				w.WriteHeader(http.StatusBadRequest)
 				return
 			}
-			if !strings.Contains(jql, "project IN (BUG)") {
+			if !strings.Contains(jql, `project IN ("BUG")`) {
 				t.Errorf("expected project filter in JQL, got %q", jql)
 			}
 			json.NewEncoder(w).Encode(map[string]interface{}{
