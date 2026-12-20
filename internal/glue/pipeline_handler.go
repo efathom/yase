@@ -110,12 +110,17 @@ func (p *PipelineHandler) Handle(ctx context.Context, msg kafka.Message) error {
 	}
 
 	markdown := string(record.RawContent)
-	if markdown == "" {
+	hasExternalVec := len(record.Vector) > 0
+	if markdown == "" && !hasExternalVec {
 		return nil // Nothing to index
 	}
 
-	// 2. Resolve collection: use _collection_id from metadata, fall back to _default
+	// 2. Resolve collection: check _collection_id metadata, then CrawlRecord.CollectionId,
+	// falling back to _default.
 	collectionID := record.Metadata["_collection_id"]
+	if collectionID == "" {
+		collectionID = record.CollectionId
+	}
 	if collectionID == "" {
 		collectionID = collection.DefaultCollectionID
 	}
@@ -129,38 +134,60 @@ func (p *PipelineHandler) Handle(ctx context.Context, msg kafka.Message) error {
 		return Permanent(fmt.Errorf("resolve engine for collection %q: %w", collectionID, err))
 	}
 
-	// 3. Semantic chunking — sentences are embedded in one batch call.
-	opts := chunking.DefaultOptions()
-	opts.Threshold = p.Threshold
-	chunks, err := chunking.SemanticChunkerWithOptions(markdown, func(texts []string) ([][]float32, error) {
-		return emb.EmbedBatch(ctx, texts)
-	}, opts)
-	if err != nil {
-		return fmt.Errorf("semantic chunker: %w", err)
-	}
-	if len(chunks) == 0 {
-		return nil
-	}
-
-	// 4. WASM pre-embed hooks (NER, PII redaction, ...). Fail closed: indexing
-	// text a redaction hook could not process would leak what it guards.
-	if p.WasmEngine != nil {
-		for i, c := range chunks {
-			processed, err := p.WasmEngine.ExecuteHooks(ctx, pipeline.PreEmbed, c)
+	var chunks []string
+	var vecs [][]float32
+	if hasExternalVec {
+		// Pre-computed external embedding supplied on the CrawlRecord: skip
+		// semantic chunking and server-side embedding, still applying optional
+		// WASM text hooks (e.g. PII redaction) when text is present.
+		text := markdown
+		if p.WasmEngine != nil && text != "" {
+			processed, err := p.WasmEngine.ExecuteHooks(ctx, pipeline.PreEmbed, text)
 			if err != nil {
-				return fmt.Errorf("WASM PreEmbed hook on chunk %d: %w", i, err)
+				return fmt.Errorf("WASM PreEmbed hook: %w", err)
 			}
-			chunks[i] = processed
+			text = processed
 		}
-	}
+		chunks = []string{text}
+		vecs = [][]float32{record.Vector}
+	} else {
+		if embedder.IsExternal(emb) {
+			return Permanent(fmt.Errorf("collection %q requires external vector on crawl record: %w", collectionID, embedder.ErrExternalEmbedder))
+		}
 
-	// 5. Embed all chunks in one batch.
-	vecs, err := emb.EmbedBatch(ctx, chunks)
-	if err != nil {
-		return fmt.Errorf("embed %d chunks: %w", len(chunks), err)
-	}
-	if len(vecs) != len(chunks) {
-		return fmt.Errorf("embedder returned %d vectors for %d chunks", len(vecs), len(chunks))
+		// 3. Semantic chunking — sentences are embedded in one batch call.
+		opts := chunking.DefaultOptions()
+		opts.Threshold = p.Threshold
+		chunks, err = chunking.SemanticChunkerWithOptions(markdown, func(texts []string) ([][]float32, error) {
+			return emb.EmbedBatch(ctx, texts)
+		}, opts)
+		if err != nil {
+			return fmt.Errorf("semantic chunker: %w", err)
+		}
+		if len(chunks) == 0 {
+			return nil
+		}
+
+		// 4. WASM pre-embed hooks (NER, PII redaction, ...). Fail closed: indexing
+		// text a redaction hook could not process would leak what it guards.
+		if p.WasmEngine != nil {
+			for i, c := range chunks {
+				processed, err := p.WasmEngine.ExecuteHooks(ctx, pipeline.PreEmbed, c)
+				if err != nil {
+					return fmt.Errorf("WASM PreEmbed hook on chunk %d: %w", i, err)
+				}
+				chunks[i] = processed
+			}
+		}
+
+		// 5. Embed all chunks in one batch.
+		vecs, err = emb.EmbedBatch(ctx, chunks)
+		if err != nil {
+			return fmt.Errorf("embed %d chunks: %w", len(chunks), err)
+		}
+		if len(vecs) != len(chunks) {
+			return fmt.Errorf("embedder returned %d vectors for %d chunks", len(vecs), len(chunks))
+		}
 	}
 
 	// 6. Build documents with engine-assigned IDs (unique within the
@@ -188,7 +215,7 @@ func (p *PipelineHandler) Handle(ctx context.Context, msg kafka.Message) error {
 		replace[auth.TenantField] = t
 	}
 	if err := eng.IngestBatch(ctx, replace, docs); err != nil {
-		if errors.Is(err, index.ErrDimensionMismatch) {
+		if errors.Is(err, index.ErrDimensionMismatch) || errors.Is(err, index.ErrInvalidVector) {
 			return Permanent(err)
 		}
 		return fmt.Errorf("index %d chunks for %s: %w", len(docs), record.Url, err)

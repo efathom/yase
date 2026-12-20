@@ -3,6 +3,7 @@ package yase.ingestion.v1;
 option go_package = "github.com/efathom/yase/proto/v1;ingestionv1";
 
 import "google/protobuf/timestamp.proto";
+import "proto/v1/index.proto";
 
 // CollectionService provides CRUD and search for collections.
 service CollectionService {
@@ -115,6 +116,7 @@ message CollectionSearchRequest {
   repeated float query_vector = 3;
   map<string, string> filters = 4;
   int32 top_k = 5;
+  map<string, FloatVector> query_vectors = 6;
 }
 
 message CollectionSearchResponse {

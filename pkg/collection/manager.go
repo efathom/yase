@@ -513,9 +513,15 @@ func (m *Manager) openCollection(c *Collection) error {
 
 // reconcile brings a freshly opened engine's vector index in line with its
 // text index, re-embedding documents whose vectors were not checkpointed.
+// Collections configured with provider "external" cannot re-embed text, so
+// reconcile drops orphaned vectors and records any missing ones without error.
 func (m *Manager) reconcile(ctx context.Context, id string, eng *index.HybridEngine, emb embedder.Embedder) {
 	start := time.Now()
-	st, err := eng.Reconcile(ctx, emb.EmbedBatch, 64)
+	var embedFn func(context.Context, []string) ([][]float32, error)
+	if !embedder.IsExternal(emb) {
+		embedFn = emb.EmbedBatch
+	}
+	st, err := eng.Reconcile(ctx, embedFn, 64)
 	if err != nil {
 		m.logger.Error("collection reconcile failed", "id", id, "error", err)
 		return
@@ -527,10 +533,26 @@ func (m *Manager) reconcile(ctx context.Context, id string, eng *index.HybridEng
 	}
 }
 
-// embedderKey identifies the embedding model a collection uses.
-func embedderKey(c *Collection) string {
+// embedderKey identifies the embedding model a collection uses. Two external
+// collections without a shared explicit model label are treated as distinct
+// vector spaces so cross-collection search uses rank-based RRF rather than
+// pooling raw cosine scores.
+func (m *Manager) embedderKey(c *Collection) string {
+	dim := strconv.Itoa(m.resolveVecDim(c.Config))
 	if e := c.Config.Embedder; e != nil {
-		return e.Provider + "|" + e.Model + "|" + e.BaseURL + "|" + strconv.Itoa(e.Dimension)
+		if e.Provider == "external" {
+			if e.Model != "" {
+				return "external|" + e.Model + "|" + dim
+			}
+			return "external-col:" + c.ID
+		}
+		return e.Provider + "|" + e.Model + "|" + e.BaseURL + "|" + dim
+	}
+	if m.globalCfg != nil && m.globalCfg.Embedder.Provider == "external" {
+		if m.globalCfg.Embedder.Model != "" {
+			return "external|" + m.globalCfg.Embedder.Model + "|" + dim
+		}
+		return "external-col:" + c.ID
 	}
 	return "global"
 }
@@ -546,7 +568,7 @@ func (m *Manager) SameEmbedder(ids []string) bool {
 		if !ok {
 			return false
 		}
-		k := embedderKey(c)
+		k := m.embedderKey(c)
 		if i == 0 {
 			key = k
 		} else if k != key {
@@ -650,12 +672,24 @@ func (m *Manager) ChunkOptions(id string) (threshold float32, maxChars int) {
 	return c.Config.Chunking.Threshold, c.Config.Chunking.MaxTokens * 4
 }
 
-// validateEmbedderRef rejects per-collection embedder endpoints that are not
-// explicitly allowed. Without this, anyone able to create a collection could
-// make the server issue requests to arbitrary (internal) URLs.
+// validateEmbedderRef rejects unknown providers and per-collection embedder
+// endpoints that are not explicitly allowed. Without the host check, anyone
+// able to create a collection could make the server issue requests to arbitrary
+// (internal) URLs.
 func (m *Manager) validateEmbedderRef(ref *EmbedderRef) error {
-	if ref == nil || ref.BaseURL == "" {
+	if ref == nil {
 		return nil
+	}
+	switch ref.Provider {
+	case "", "external", "mock", "ollama", "tei", "openai":
+	default:
+		return fmt.Errorf("%w: unknown embedder provider %q", ErrInvalidConfig, ref.Provider)
+	}
+	if ref.BaseURL == "" {
+		return nil
+	}
+	if ref.Provider == "external" {
+		return fmt.Errorf("%w: external embedder must not set base_url", ErrInvalidConfig)
 	}
 	u, err := url.Parse(ref.BaseURL)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
@@ -716,17 +750,25 @@ func (m *Manager) resolveCentroidRate(cfg CollectionConfig) int {
 
 func (m *Manager) resolveEmbedder(cfg CollectionConfig) (embedder.Embedder, error) {
 	if cfg.Embedder != nil {
+		dim := cfg.Embedder.Dimension
+		if dim == 0 {
+			dim = m.resolveVecDim(cfg)
+		}
 		embCfg := config.EmbedderConfig{
 			Provider:  cfg.Embedder.Provider,
 			Model:     cfg.Embedder.Model,
 			BaseURL:   cfg.Embedder.BaseURL,
 			APIKey:    cfg.Embedder.APIKey,
-			Dimension: cfg.Embedder.Dimension,
+			Dimension: dim,
 		}
 		return embedder.NewFromConfig(embCfg)
 	}
 	if m.globalCfg != nil {
-		return embedder.NewFromConfig(m.globalCfg.Embedder)
+		embCfg := m.globalCfg.Embedder
+		if cfg.VecDim > 0 && embCfg.Provider == "external" {
+			embCfg.Dimension = cfg.VecDim
+		}
+		return embedder.NewFromConfig(embCfg)
 	}
 	return embedder.NewFromConfig(config.EmbedderConfig{
 		Provider:  "mock",

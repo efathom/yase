@@ -118,6 +118,7 @@ func main() {
 	// HTTP gateway: legacy /search uses the _default engine; collections use the manager.
 	handler := gateway.NewHandler(&gateway.LocalSearcher{Engine: defaultEngine}, emb)
 	handler.WithCollectionSearcher(collection.NewSearcher(mgr))
+	handler.WithIngester(&gateway.LocalDocumentIngester{Manager: mgr})
 	if err := handler.SetTrustedProxies(cfg.Server.TrustedProxies); err != nil {
 		slog.Error("invalid server.trusted_proxies", "error", err)
 		os.Exit(1)

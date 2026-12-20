@@ -33,11 +33,39 @@ func New(baseURL, apiKey string) *Client {
 
 // SearchRequest is the search query parameters.
 type SearchRequest struct {
-	Query    string            `json:"query"`
-	Filters  map[string]string `json:"filters,omitempty"`
-	TopK     int               `json:"top_k,omitempty"`
-	PageSize int               `json:"page_size,omitempty"`
-	Offset   int               `json:"offset,omitempty"`
+	Query       string            `json:"query,omitempty"`
+	QueryVector []float32         `json:"query_vector,omitempty"`
+	Filters     map[string]string `json:"filters,omitempty"`
+	TopK        int               `json:"top_k,omitempty"`
+	PageSize    int               `json:"page_size,omitempty"`
+	Offset      int               `json:"offset,omitempty"`
+}
+
+// CrossCollectionSearchRequest searches across multiple collections.
+type CrossCollectionSearchRequest struct {
+	Query        string               `json:"query,omitempty"`
+	QueryVector  []float32            `json:"query_vector,omitempty"`
+	QueryVectors map[string][]float32 `json:"query_vectors,omitempty"`
+	Collections  []string             `json:"collections,omitempty"`
+	Filters      map[string]string    `json:"filters,omitempty"`
+	TopK         int                  `json:"top_k,omitempty"`
+	PageSize     int                  `json:"page_size,omitempty"`
+	Offset       int                  `json:"offset,omitempty"`
+}
+
+// Document is a document submitted for indexing over HTTP.
+type Document struct {
+	ID       *uint32           `json:"id,omitempty"`
+	Text     string            `json:"text,omitempty"`
+	Vector   []float32         `json:"vector,omitempty"`
+	Metadata map[string]string `json:"metadata,omitempty"`
+}
+
+// IngestResponse is returned by IndexDocuments and IndexCollectionDocuments.
+type IngestResponse struct {
+	Status  string   `json:"status"`
+	Indexed int      `json:"indexed"`
+	DocIDs  []uint32 `json:"doc_ids,omitempty"`
 }
 
 // SearchResponse contains search results.
@@ -54,6 +82,7 @@ type SearchResponse struct {
 type SearchResult struct {
 	ID            uint32            `json:"id"`
 	Text          string            `json:"text,omitempty"`
+	CollectionID  string            `json:"collection_id,omitempty"`
 	FusedScore    float64           `json:"fused_score"`
 	BM25Score     float64           `json:"bm25_score"`
 	SemanticScore float32           `json:"semantic_score"`
@@ -62,7 +91,8 @@ type SearchResult struct {
 
 // RAGRequest is the RAG query parameters.
 type RAGRequest struct {
-	Query       string            `json:"query"`
+	Query       string            `json:"query,omitempty"`
+	QueryVector []float32         `json:"query_vector,omitempty"`
 	Filters     map[string]string `json:"filters,omitempty"`
 	TopK        int               `json:"top_k,omitempty"`
 	IncludeText bool              `json:"include_text"`
@@ -88,10 +118,47 @@ type Citation struct {
 	Metadata       map[string]string `json:"metadata,omitempty"`
 }
 
-// Search executes a hybrid search query.
+// Search executes a hybrid search query against the _default collection.
 func (c *Client) Search(ctx context.Context, req SearchRequest) (*SearchResponse, error) {
 	var resp SearchResponse
 	if err := c.doJSON(ctx, "POST", "/search", req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// CollectionSearch executes a search against a specific collection.
+func (c *Client) CollectionSearch(ctx context.Context, collectionID string, req SearchRequest) (*SearchResponse, error) {
+	var resp SearchResponse
+	if err := c.doJSON(ctx, "POST", "/v1/collections/"+collectionID+"/search", req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// CrossCollectionSearch executes a search across multiple collections,
+// optionally providing per-collection external query embeddings via QueryVectors.
+func (c *Client) CrossCollectionSearch(ctx context.Context, req CrossCollectionSearchRequest) (*SearchResponse, error) {
+	var resp SearchResponse
+	if err := c.doJSON(ctx, "POST", "/v1/collections/search", req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// IndexDocuments indexes one or more documents into the _default collection.
+func (c *Client) IndexDocuments(ctx context.Context, docs ...Document) (*IngestResponse, error) {
+	var resp IngestResponse
+	if err := c.doJSON(ctx, "POST", "/v1/documents", map[string]any{"documents": docs}, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// IndexCollectionDocuments indexes one or more documents into a specific collection.
+func (c *Client) IndexCollectionDocuments(ctx context.Context, collectionID string, docs ...Document) (*IngestResponse, error) {
+	var resp IngestResponse
+	if err := c.doJSON(ctx, "POST", "/v1/collections/"+collectionID+"/documents", map[string]any{"documents": docs}, &resp); err != nil {
 		return nil, err
 	}
 	return &resp, nil

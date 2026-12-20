@@ -150,6 +150,9 @@ func main() {
 		probeEmb = ce.Unwrap()
 	}
 	health := app.ServeHealth(cfg.Server.HealthPort, func(ctx context.Context) error {
+		if embedder.IsExternal(probeEmb) {
+			return nil
+		}
 		_, err := probeEmb.Embed(ctx, "ping")
 		return err
 	})

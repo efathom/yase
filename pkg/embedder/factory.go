@@ -14,6 +14,9 @@ func NewFromConfig(cfg config.EmbedderConfig) (Embedder, error) {
 	var emb Embedder
 
 	switch cfg.Provider {
+	case "external":
+		return NewExternalEmbedder(cfg.Dimension), nil
+
 	case "mock":
 		emb = NewMockEmbedder(cfg.Dimension)
 

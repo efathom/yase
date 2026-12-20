@@ -28,6 +28,7 @@ import (
 	"github.com/efathom/yase/pkg/embedder"
 	"github.com/efathom/yase/pkg/logging"
 	"github.com/efathom/yase/pkg/metrics"
+	"github.com/efathom/yase/pkg/vector"
 )
 
 func main() {
@@ -183,10 +184,11 @@ func main() {
 }
 
 type searchRequest struct {
-	Alias   string            `json:"alias"`
-	Query   string            `json:"query"`
-	Filters map[string]string `json:"filters,omitempty"`
-	TopK    int               `json:"top_k"`
+	Alias       string            `json:"alias"`
+	Query       string            `json:"query,omitempty"`
+	QueryVector []float32         `json:"query_vector,omitempty"`
+	Filters     map[string]string `json:"filters,omitempty"`
+	TopK        int               `json:"top_k"`
 }
 
 func handleSearch(w http.ResponseWriter, r *http.Request, coord *query.Coordinator, emb embedder.Embedder) {
@@ -197,9 +199,19 @@ func handleSearch(w http.ResponseWriter, r *http.Request, coord *query.Coordinat
 		writeJSON(w, 400, map[string]string{"error": "invalid JSON"})
 		return
 	}
-	if req.Query == "" || len(req.Query) > 4096 {
-		writeJSON(w, 400, map[string]string{"error": "query required (max 4096 bytes)"})
+	if len(req.Query) > 4096 {
+		writeJSON(w, 400, map[string]string{"error": "query too long (max 4096 bytes)"})
 		return
+	}
+	if req.Query == "" && len(req.QueryVector) == 0 {
+		writeJSON(w, 400, map[string]string{"error": "query or query_vector is required"})
+		return
+	}
+	if len(req.QueryVector) > 0 {
+		if err := vector.ValidateFinite(req.QueryVector); err != nil {
+			writeJSON(w, 400, map[string]string{"error": "invalid query_vector: " + err.Error()})
+			return
+		}
 	}
 	if req.Alias == "" {
 		req.Alias = "default"
@@ -213,10 +225,18 @@ func handleSearch(w http.ResponseWriter, r *http.Request, coord *query.Coordinat
 	// Tenant scoping is injected server-side and cannot be overridden.
 	req.Filters = auth.InjectTenantFilter(auth.FromContext(r.Context()), req.Filters)
 
-	queryVec, err := emb.Embed(r.Context(), req.Query)
-	if err != nil {
-		writeJSON(w, 500, map[string]string{"error": "embedding failed"})
-		return
+	queryVec := req.QueryVector
+	if len(queryVec) == 0 {
+		if embedder.IsExternal(emb) {
+			writeJSON(w, 400, map[string]string{"error": embedder.ErrExternalEmbedder.Error()})
+			return
+		}
+		var err error
+		queryVec, err = emb.Embed(r.Context(), req.Query)
+		if err != nil {
+			writeJSON(w, 500, map[string]string{"error": "embedding failed"})
+			return
+		}
 	}
 
 	resp, err := coord.Search(r.Context(), &query.SearchRequest{

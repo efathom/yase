@@ -19,15 +19,19 @@ import (
 	"github.com/efathom/yase/pkg/embedder"
 	"github.com/efathom/yase/pkg/index"
 	"github.com/efathom/yase/pkg/metrics"
+	"github.com/efathom/yase/pkg/vector"
 )
 
-// SearchRequest is the JSON body for POST /search.
+// SearchRequest is the JSON body for POST /search and POST /v1/collections/{id}/search.
+// Callers may supply Query (embedded server-side for managed collections),
+// QueryVector (pre-computed external embedding), or both (hybrid BM25 + external vector).
 type SearchRequest struct {
-	Query    string            `json:"query"`
-	Filters  map[string]string `json:"filters,omitempty"`
-	TopK     int               `json:"top_k"`
-	PageSize int               `json:"page_size,omitempty"` // results per page (default = top_k)
-	Offset   int               `json:"offset,omitempty"`    // pagination offset
+	Query       string            `json:"query,omitempty"`
+	QueryVector []float32         `json:"query_vector,omitempty"`
+	Filters     map[string]string `json:"filters,omitempty"`
+	TopK        int               `json:"top_k"`
+	PageSize    int               `json:"page_size,omitempty"` // results per page (default = top_k)
+	Offset      int               `json:"offset,omitempty"`    // pagination offset
 }
 
 // SearchResult is a single item in the response.
@@ -42,13 +46,18 @@ type SearchResult struct {
 }
 
 // CrossCollectionSearchRequest is the JSON body for POST /v1/collections/search.
+// QueryVector applies to collections whose dimension matches; QueryVectors maps
+// specific collection IDs to their own pre-computed query embeddings and takes
+// precedence over QueryVector.
 type CrossCollectionSearchRequest struct {
-	Query       string            `json:"query"`
-	Collections []string          `json:"collections,omitempty"` // empty = all collections
-	Filters     map[string]string `json:"filters,omitempty"`
-	TopK        int               `json:"top_k"`
-	PageSize    int               `json:"page_size,omitempty"`
-	Offset      int               `json:"offset,omitempty"`
+	Query        string               `json:"query,omitempty"`
+	QueryVector  []float32            `json:"query_vector,omitempty"`
+	QueryVectors map[string][]float32 `json:"query_vectors,omitempty"`
+	Collections  []string             `json:"collections,omitempty"` // empty = all collections
+	Filters      map[string]string    `json:"filters,omitempty"`
+	TopK         int                  `json:"top_k"`
+	PageSize     int                  `json:"page_size,omitempty"`
+	Offset       int                  `json:"offset,omitempty"`
 }
 
 // SearchResponse is the JSON response for POST /search.
@@ -73,6 +82,7 @@ type Handler struct {
 	Searcher       Searcher
 	Embedder       embedder.Embedder
 	Collections    CollectionSearchBackend // nil if collections not initialized
+	Ingester       DocumentIngester        // nil if HTTP document ingest not wired
 	trustedProxies []netip.Prefix
 	Audit          *audit.Logger      // nil = audit disabled
 	Cache          *cache.SearchCache // nil = cache disabled
@@ -97,6 +107,13 @@ func (h *Handler) WithCollectionSearcher(cs *collection.Searcher) *Handler {
 // WithCollectionBackend sets the collection search backend (local or remote).
 func (h *Handler) WithCollectionBackend(b CollectionSearchBackend) *Handler {
 	h.Collections = b
+	return h
+}
+
+// WithIngester attaches a document ingester for POST /v1/documents and
+// POST /v1/collections/{id}/documents.
+func (h *Handler) WithIngester(ing DocumentIngester) *Handler {
+	h.Ingester = ing
 	return h
 }
 
@@ -230,15 +247,17 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	// Legacy search → _default collection (backward compat)
 	mux.Handle("POST /search", h.requireScope("search", http.HandlerFunc(h.handleSearch)))
 	mux.Handle("POST /v1/rag", h.requireScope("search", http.HandlerFunc(h.handleRAG)))
+	mux.Handle("POST /v1/documents", h.requireScope("ingest", http.HandlerFunc(h.handleDefaultIngest)))
 	mux.Handle("DELETE /v1/documents", h.requireScope("delete", http.HandlerFunc(h.handleDelete)))
 	mux.Handle("DELETE /v1/documents/query", h.requireScope("delete", http.HandlerFunc(h.handleDeleteByQuery)))
 	mux.Handle("GET /v1/suggest", h.requireScope("search", http.HandlerFunc(h.handleSuggest)))
 	mux.HandleFunc("GET /health", h.handleHealth)
 	mux.HandleFunc("GET /ready", h.handleReady)
 
-	// Collection search endpoints
+	// Collection endpoints
 	mux.Handle("POST /v1/collections/search", h.requireScope("search", http.HandlerFunc(h.handleCrossCollectionSearch)))
 	mux.Handle("POST /v1/collections/{id}/search", h.requireScope("search", http.HandlerFunc(h.handleCollectionSearch)))
+	mux.Handle("POST /v1/collections/{id}/documents", h.requireScope("ingest", http.HandlerFunc(h.handleCollectionIngest)))
 }
 
 func clampTopK(topK int) int {
@@ -277,7 +296,7 @@ func (h *Handler) handleSearch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if msg := validateQuery(req.Query); msg != "" {
+	if msg := validateSearchInput(req.Query, req.QueryVector, nil); msg != "" {
 		writeJSON(w, http.StatusBadRequest, SearchResponse{Status: "error: " + msg})
 		return
 	}
@@ -289,32 +308,40 @@ func (h *Handler) handleSearch(w http.ResponseWriter, r *http.Request) {
 	var scored []index.ScoredResult
 	var cacheGen uint64
 	if h.Cache != nil {
-		scored = h.Cache.Get(req.Query, filters, req.TopK)
+		scored = h.Cache.GetWithVector(req.Query, req.QueryVector, filters, req.TopK)
 		if scored == nil {
 			cacheGen = h.Cache.Generation()
 		}
 	}
 
 	if scored == nil {
-		// Vectorize query
-		queryVec, err := h.Embedder.Embed(r.Context(), req.Query)
-		if err != nil {
-			writeJSON(w, http.StatusInternalServerError, SearchResponse{
-				Status: "error: embedding failed",
-			})
-			return
+		queryVec := req.QueryVector
+		if len(queryVec) == 0 {
+			if embedder.IsExternal(h.Embedder) {
+				writeJSON(w, http.StatusBadRequest, SearchResponse{
+					Status: "error: " + embedder.ErrExternalEmbedder.Error(),
+				})
+				return
+			}
+			var err error
+			queryVec, err = h.Embedder.Embed(r.Context(), req.Query)
+			if err != nil {
+				writeJSON(w, http.StatusInternalServerError, SearchResponse{
+					Status: "error: embedding failed",
+				})
+				return
+			}
 		}
 
 		// Hybrid search via backend (local or remote)
+		var err error
 		scored, err = h.Searcher.HybridSearch(r.Context(), req.Query, queryVec, filters, req.TopK)
 		if err != nil {
-			writeJSON(w, http.StatusInternalServerError, SearchResponse{
-				Status: "error: search failed",
-			})
+			h.writeSearchError(w, err)
 			return
 		}
 		if h.Cache != nil && scored != nil {
-			h.Cache.PutIfGeneration(req.Query, filters, req.TopK, scored, cacheGen)
+			h.Cache.PutIfGenerationWithVector(req.Query, req.QueryVector, filters, req.TopK, scored, cacheGen)
 		}
 	}
 
@@ -371,7 +398,7 @@ func (h *Handler) handleCollectionSearch(w http.ResponseWriter, r *http.Request)
 		writeJSON(w, http.StatusBadRequest, SearchResponse{Status: "error: invalid JSON"})
 		return
 	}
-	if msg := validateQuery(req.Query); msg != "" {
+	if msg := validateSearchInput(req.Query, req.QueryVector, nil); msg != "" {
 		writeJSON(w, http.StatusBadRequest, SearchResponse{Status: "error: " + msg})
 		return
 	}
@@ -379,7 +406,7 @@ func (h *Handler) handleCollectionSearch(w http.ResponseWriter, r *http.Request)
 	filters := auth.InjectTenantFilter(auth.FromContext(r.Context()), req.Filters)
 
 	start := time.Now()
-	results, err := h.Collections.SearchCollections(r.Context(), callerTenant(r), []string{colID}, false, req.Query, filters, req.TopK)
+	results, err := h.Collections.SearchCollections(r.Context(), callerTenant(r), []string{colID}, false, req.Query, req.QueryVector, nil, filters, req.TopK)
 	if err != nil {
 		h.writeSearchError(w, err)
 		return
@@ -401,7 +428,7 @@ func (h *Handler) handleCrossCollectionSearch(w http.ResponseWriter, r *http.Req
 		writeJSON(w, http.StatusBadRequest, SearchResponse{Status: "error: invalid JSON"})
 		return
 	}
-	if msg := validateQuery(req.Query); msg != "" {
+	if msg := validateSearchInput(req.Query, req.QueryVector, req.QueryVectors); msg != "" {
 		writeJSON(w, http.StatusBadRequest, SearchResponse{Status: "error: " + msg})
 		return
 	}
@@ -409,7 +436,7 @@ func (h *Handler) handleCrossCollectionSearch(w http.ResponseWriter, r *http.Req
 	filters := auth.InjectTenantFilter(auth.FromContext(r.Context()), req.Filters)
 
 	start := time.Now()
-	results, err := h.Collections.SearchCollections(r.Context(), callerTenant(r), req.Collections, true, req.Query, filters, req.TopK)
+	results, err := h.Collections.SearchCollections(r.Context(), callerTenant(r), req.Collections, true, req.Query, req.QueryVector, req.QueryVectors, filters, req.TopK)
 	if err != nil {
 		h.writeSearchError(w, err)
 		return
@@ -432,7 +459,11 @@ func (h *Handler) writeSearchError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, collection.ErrNotFound):
 		writeJSON(w, http.StatusNotFound, SearchResponse{Status: "error: collection not found"})
-	case errors.Is(err, index.ErrDimensionMismatch), errors.Is(err, collection.ErrInvalidConfig):
+	case errors.Is(err, embedder.ErrExternalEmbedder):
+		writeJSON(w, http.StatusBadRequest, SearchResponse{Status: "error: " + embedder.ErrExternalEmbedder.Error()})
+	case errors.Is(err, index.ErrDimensionMismatch),
+		errors.Is(err, index.ErrInvalidVector),
+		errors.Is(err, collection.ErrInvalidConfig):
 		writeJSON(w, http.StatusBadRequest, SearchResponse{Status: "error: invalid search request"})
 	default:
 		slog.Error("search failed", "error", err)
@@ -444,12 +475,29 @@ func (h *Handler) writeSearchError(w http.ResponseWriter, err error) {
 // expansions or embedding calls.
 const maxQueryBytes = 4096
 
-func validateQuery(q string) string {
-	switch {
-	case strings.TrimSpace(q) == "":
-		return "query is required"
-	case len(q) > maxQueryBytes:
+func validateSearchInput(q string, queryVec []float32, queryVectors map[string][]float32) string {
+	if len(q) > maxQueryBytes {
 		return "query too long"
+	}
+	hasQuery := strings.TrimSpace(q) != ""
+	hasVec := len(queryVec) > 0
+	if hasVec {
+		if err := vector.ValidateFinite(queryVec); err != nil {
+			return "invalid query_vector: " + err.Error()
+		}
+	}
+	hasPerColVec := false
+	for colID, v := range queryVectors {
+		if len(v) == 0 {
+			continue
+		}
+		hasPerColVec = true
+		if err := vector.ValidateFinite(v); err != nil {
+			return "invalid query_vectors[" + colID + "]: " + err.Error()
+		}
+	}
+	if !hasQuery && !hasVec && !hasPerColVec {
+		return "query or query_vector is required"
 	}
 	return ""
 }
@@ -493,6 +541,11 @@ func (h *Handler) handleHealth(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (h *Handler) handleReady(w http.ResponseWriter, r *http.Request) {
+	// External-embedding deployments have no server-side embedder to probe.
+	if embedder.IsExternal(h.Embedder) {
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ready"})
+		return
+	}
 	// Readiness reflects "can serve requests": the embedder must be reachable.
 	// Unwrap CachedEmbedder so readiness probes hit the live backend rather
 	// than returning a cached "ping" vector indefinitely after an outage.

@@ -83,6 +83,9 @@ func (he *HybridEngine) HybridSearch(
 	if len(queryVec) != he.VecDim {
 		return nil, fmt.Errorf("%w: query has %d dims, collection has %d", ErrDimensionMismatch, len(queryVec), he.VecDim)
 	}
+	if err := vector.ValidateFinite(queryVec); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidVector, err)
+	}
 	q := vector.Normalized(queryVec)
 
 	metrics.HNSWNodeCount.Set(float64(he.Graph.Len()))

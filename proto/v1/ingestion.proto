@@ -11,6 +11,7 @@ message CrawlRecord {
   map<string, string> metadata = 3;
   int64 crawled_at_unix = 4;
   string collection_id = 5; // target collection (empty = _default)
+  repeated float vector = 6; // optional pre-computed external embedding
 }
 
 // BatchIngestRequest batches multiple records to reduce HTTP/2 framing overhead.

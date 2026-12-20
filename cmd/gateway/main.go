@@ -87,10 +87,11 @@ func main() {
 	watchCtx, stopWatch := context.WithCancel(context.Background())
 	defer stopWatch()
 
-	// Wire up gateway handler. Collections, RAG text and deletes are served by
+	// Wire up gateway handler. Collections, RAG text, ingest and deletes are served by
 	// the indexer over gRPC.
 	handler := gateway.NewHandler(searcher, emb)
 	handler.WithCollectionBackend(&gateway.RemoteCollectionSearch{Client: indexClient})
+	handler.WithIngester(&gateway.RemoteDocumentIngester{Client: indexClient})
 	if err := handler.SetTrustedProxies(cfg.Server.TrustedProxies); err != nil {
 		slog.Error("invalid server.trusted_proxies", "error", err)
 		os.Exit(1)
