@@ -179,8 +179,8 @@ type EmbedderConfig struct {
 	Model          string        `mapstructure:"model"`
 	APIKey         string        `mapstructure:"api_key"`
 	BaseURL        string        `mapstructure:"base_url"`
-	EndpointPath   string        `mapstructure:"endpoint_path"`   // optional path override (default "/v1/embeddings")
-	AuthHeader     string        `mapstructure:"auth_header"`     // optional auth header name (e.g. "api-key" for Azure OpenAI)
+	EndpointPath   string        `mapstructure:"endpoint_path"` // optional path override (default "/v1/embeddings")
+	AuthHeader     string        `mapstructure:"auth_header"`   // optional auth header name (e.g. "api-key" for Azure OpenAI)
 	Dimension      int           `mapstructure:"dimension"`
 	SendDimensions bool          `mapstructure:"send_dimensions"` // include "dimensions" in request body (OpenAI v3 Matryoshka)
 	Timeout        time.Duration `mapstructure:"timeout"`
