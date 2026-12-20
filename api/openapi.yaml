@@ -58,6 +58,26 @@ paths:
                 $ref: '#/components/schemas/RAGResponse'
 
   /v1/documents:
+    post:
+      summary: Index documents into the _default collection
+      description: Accepts a single document or a batch (`documents`, max 1000). Requires the `ingest` scope when auth is enabled. Supply `vector` directly for external embeddings, or omit it on managed collections to embed `text` server-side.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/IngestDocumentsRequest'
+      responses:
+        '200':
+          description: Documents indexed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IngestDocumentsResponse'
+        '400':
+          description: Invalid payload, missing vector on external collection, or dimension mismatch
+        '403':
+          description: Insufficient scope or document ID owned by another tenant
     delete:
       summary: Delete documents by ID
       requestBody:
@@ -181,6 +201,36 @@ paths:
           description: Collection deleted
         '403':
           description: Cannot delete _default collection
+        '404':
+          description: Collection not found
+
+  /v1/collections/{id}/documents:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+    post:
+      summary: Index documents into a specific collection
+      description: Accepts a single document or a batch (`documents`, max 1000). Requires the `ingest` scope when auth is enabled.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/IngestDocumentsRequest'
+      responses:
+        '200':
+          description: Documents indexed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IngestDocumentsResponse'
+        '400':
+          description: Invalid payload, missing vector on external collection, or dimension mismatch
+        '403':
+          description: Insufficient scope or document ID owned by another tenant
         '404':
           description: Collection not found
 
@@ -314,11 +364,17 @@ components:
   schemas:
     SearchRequest:
       type: object
-      required: [query]
+      description: 'Requires `query`, `query_vector`, or both. Collections with `embedder.provider: "external"` require `query_vector`.'
       properties:
         query:
           type: string
-          description: Search query text
+          description: Search query text (optional when `query_vector` is supplied)
+        query_vector:
+          type: array
+          items:
+            type: number
+            format: float
+          description: Pre-computed query embedding vector (skips server-side embedding)
         filters:
           type: object
           additionalProperties:
@@ -383,10 +439,25 @@ components:
 
     CrossCollectionSearchRequest:
       type: object
-      required: [query]
+      description: Requires `query`, `query_vector`, `query_vectors`, or a combination.
       properties:
         query:
           type: string
+          description: Search query text (optional when vectors are supplied)
+        query_vector:
+          type: array
+          items:
+            type: number
+            format: float
+          description: Shared pre-computed query vector for collections matching its dimension
+        query_vectors:
+          type: object
+          additionalProperties:
+            type: array
+            items:
+              type: number
+              format: float
+          description: Per-collection pre-computed query vectors (collection ID -> vector); takes precedence over `query_vector`
         collections:
           type: array
           items:
@@ -465,6 +536,8 @@ components:
     CollectionConfig:
       type: object
       properties:
+        embedder:
+          $ref: '#/components/schemas/EmbedderRef'
         arena_size_bytes:
           type: integer
           format: uint64
@@ -474,6 +547,79 @@ components:
           type: integer
         sync_schedule:
           type: string
+
+    EmbedderRef:
+      type: object
+      properties:
+        provider:
+          type: string
+          enum: [tei, ollama, openai, external, mock]
+        model:
+          type: string
+        base_url:
+          type: string
+          description: 'Must be omitted for `provider: "external"` and allowlisted in `collections.allowed_embedder_hosts` otherwise'
+        api_key:
+          type: string
+        dimension:
+          type: integer
+
+    IngestDocument:
+      type: object
+      properties:
+        id:
+          type: integer
+          format: uint32
+          description: Optional document ID (auto-assigned when omitted)
+        text:
+          type: string
+          description: Document text for BM25/RAG (optional when `vector` is supplied)
+        vector:
+          type: array
+          items:
+            type: number
+            format: float
+          description: Pre-computed embedding vector (required for `external` collections)
+        metadata:
+          type: object
+          additionalProperties:
+            type: string
+
+    IngestDocumentsRequest:
+      type: object
+      description: Submit either `documents` (batch, up to 1000) or top-level single-document fields (`id`, `text`, `vector`, `metadata`).
+      properties:
+        documents:
+          type: array
+          items:
+            $ref: '#/components/schemas/IngestDocument'
+        id:
+          type: integer
+          format: uint32
+        text:
+          type: string
+        vector:
+          type: array
+          items:
+            type: number
+            format: float
+        metadata:
+          type: object
+          additionalProperties:
+            type: string
+
+    IngestDocumentsResponse:
+      type: object
+      properties:
+        status:
+          type: string
+        indexed:
+          type: integer
+        doc_ids:
+          type: array
+          items:
+            type: integer
+            format: uint32
 
     CollectionStats:
       type: object
@@ -491,10 +637,16 @@ components:
 
     RAGRequest:
       type: object
-      required: [query]
+      description: Requires `query`, `query_vector`, or both.
       properties:
         query:
           type: string
+        query_vector:
+          type: array
+          items:
+            type: number
+            format: float
+          description: Optional pre-computed query embedding vector
         filters:
           type: object
           additionalProperties:

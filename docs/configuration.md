@@ -6,10 +6,14 @@ YAML config with env var overrides (`YASE_<SECTION>_<KEY>`). See [`configs/defau
 
 ```yaml
 embedder:
-  provider: tei
+  provider: tei   # "tei" | "ollama" | "openai" | "external" | "mock"
   model: Alibaba-NLP/gte-modernbert-base
   dimension: 768
+```
 
+Set `embedder.provider: external` to run without a server-side embedding service (callers supply `vector` on ingest and `query_vector` / `query_vectors` on search, and `/ready` skips the embedder probe). This can also be configured per collection via `config.embedder.provider: "external"` while other collections continue using `tei`, `ollama`, or `openai`.
+
+```yaml
 reranker:
   enabled: false
   provider: tei
