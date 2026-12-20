@@ -8,10 +8,11 @@ import (
 
 // knownEmbedderProviders are the valid embedder.provider values.
 var knownEmbedderProviders = map[string]bool{
-	"mock":   true,
-	"ollama": true,
-	"tei":    true,
-	"openai": true,
+	"external": true,
+	"mock":     true,
+	"ollama":   true,
+	"tei":      true,
+	"openai":   true,
 }
 
 func validatePort(name string, port int, errs *[]error) {

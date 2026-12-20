@@ -20,6 +20,8 @@ var (
 	ErrEngineClosed = errors.New("hybrid engine is closed")
 	// ErrDimensionMismatch is returned when a vector's length differs from the engine's.
 	ErrDimensionMismatch = errors.New("vector dimension mismatch")
+	// ErrInvalidVector is returned when a vector contains NaN or Inf values.
+	ErrInvalidVector = errors.New("invalid vector")
 	// ErrIDSpaceExhausted is returned when the engine has assigned every uint32 ID.
 	ErrIDSpaceExhausted = errors.New("document ID space exhausted; compact or reindex")
 )
@@ -278,6 +280,9 @@ func (he *HybridEngine) IngestBatch(ctx context.Context, replace map[string]stri
 	for _, d := range docs {
 		if len(d.Vector) != he.VecDim {
 			return fmt.Errorf("%w: got %d, want %d", ErrDimensionMismatch, len(d.Vector), he.VecDim)
+		}
+		if err := vector.ValidateFinite(d.Vector); err != nil {
+			return fmt.Errorf("%w: %v", ErrInvalidVector, err)
 		}
 	}
 

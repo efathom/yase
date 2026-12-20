@@ -118,7 +118,8 @@ func (s *CollectionServer) SearchCollection(ctx context.Context, req *ingestionv
 		return nil, status.Error(codes.PermissionDenied, "search scope required")
 	}
 	r, err := s.searcher.Search(ctx, &ingestionv1.SearchRequest{
-		Query: req.Query, QueryVector: req.QueryVector, Filters: req.Filters, TopK: req.TopK,
+		Query: req.Query, QueryVector: req.QueryVector, QueryVectors: req.QueryVectors,
+		Filters: req.Filters, TopK: req.TopK,
 		CollectionIds: req.CollectionIds, CrossCollection: true,
 	})
 	if err != nil {

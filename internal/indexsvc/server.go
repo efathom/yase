@@ -6,9 +6,11 @@ package indexsvc
 import (
 	"context"
 	"errors"
+	"strings"
 
 	"github.com/efathom/yase/pkg/auth"
 	"github.com/efathom/yase/pkg/collection"
+	"github.com/efathom/yase/pkg/embedder"
 	"github.com/efathom/yase/pkg/index"
 	ingestionv1 "github.com/efathom/yase/proto/v1"
 	"google.golang.org/grpc/codes"
@@ -91,7 +93,10 @@ func toStatus(err error) error {
 		return status.Error(codes.AlreadyExists, err.Error())
 	case errors.Is(err, collection.ErrDefaultDelete):
 		return status.Error(codes.FailedPrecondition, err.Error())
-	case errors.Is(err, collection.ErrInvalidConfig), errors.Is(err, index.ErrDimensionMismatch):
+	case errors.Is(err, collection.ErrInvalidConfig),
+		errors.Is(err, index.ErrDimensionMismatch),
+		errors.Is(err, index.ErrInvalidVector),
+		errors.Is(err, embedder.ErrExternalEmbedder):
 		return status.Error(codes.InvalidArgument, err.Error())
 	case errors.Is(err, index.ErrEngineClosed):
 		return status.Error(codes.Unavailable, err.Error())
@@ -107,36 +112,90 @@ func toStatus(err error) error {
 }
 
 // Ingest adds a document, tagging it with the effective tenant. Replacing an
-// existing document ID owned by another tenant is refused.
+// existing document ID owned by another tenant is refused. When vector is
+// omitted, the collection's embedder vectorizes text (failing with
+// InvalidArgument on "external" collections).
 func (s *Server) Ingest(ctx context.Context, req *ingestionv1.IngestRequest) (*ingestionv1.IngestResponse, error) {
 	if ac := auth.FromContext(ctx); ac != nil && !ac.HasScope("ingest") {
 		return nil, status.Error(codes.PermissionDenied, "ingest scope required")
 	}
-	tenant := effectiveTenant(ctx, "")
-	eng, err := s.engineFor(ctx, tenant, req.CollectionId)
+	tenant := effectiveTenant(ctx, req.CallerTenant)
+	colID := req.CollectionId
+	if colID == "" {
+		colID = collection.DefaultCollectionID
+	}
+	eng, err := s.engineFor(ctx, tenant, colID)
 	if err != nil {
 		return nil, err
 	}
-	if tenant != "" {
-		existing, err := eng.GetDocumentsByIDs(ctx, []uint32{req.DocId})
+
+	vec := req.Vector
+	if len(vec) == 0 {
+		if s.mgr == nil {
+			return nil, status.Error(codes.InvalidArgument, "vector is required")
+		}
+		emb, err := s.mgr.GetEmbedder(colID)
 		if err != nil {
 			return nil, toStatus(err)
 		}
-		if d, ok := existing[req.DocId]; ok && d.Metadata[auth.TenantField] != tenant {
+		if embedder.IsExternal(emb) {
+			return nil, toStatus(embedder.ErrExternalEmbedder)
+		}
+		if strings.TrimSpace(req.Text) == "" {
+			return nil, status.Error(codes.InvalidArgument, "vector or text is required")
+		}
+		if vec, err = emb.Embed(ctx, req.Text); err != nil {
+			return nil, status.Error(codes.Unavailable, "embed document: "+err.Error())
+		}
+	}
+
+	docID := req.DocId
+	if req.AssignId {
+		docID, err = eng.NextID()
+		if err != nil {
+			return nil, toStatus(err)
+		}
+	} else if tenant != "" {
+		existing, err := eng.GetDocumentsByIDs(ctx, []uint32{docID})
+		if err != nil {
+			return nil, toStatus(err)
+		}
+		if d, ok := existing[docID]; ok && d.Metadata[auth.TenantField] != tenant {
 			return nil, status.Error(codes.PermissionDenied, "document id belongs to another tenant")
 		}
 	}
+
+	meta := make(map[string]string, len(req.Metadata)+1)
+	for k, v := range req.Metadata {
+		meta[k] = v
+	}
+	if tenant != "" {
+		// Overwrites any caller-supplied "_tenant" with the effective one.
+		meta[auth.TenantField] = tenant
+	}
 	doc := index.Document{
-		ID:     req.DocId,
-		Text:   req.Text,
-		Vector: req.Vector,
-		// Overwrites any caller-supplied "_tenant" with the authenticated one.
-		Metadata: auth.InjectTenantMetadata(auth.FromContext(ctx), req.Metadata),
+		ID:       docID,
+		Text:     req.Text,
+		Vector:   vec,
+		Metadata: meta,
 	}
 	if err := eng.Ingest(ctx, doc); err != nil {
 		return nil, toStatus(err)
 	}
-	return &ingestionv1.IngestResponse{Ok: true}, nil
+	return &ingestionv1.IngestResponse{Ok: true, DocId: docID}, nil
+}
+
+func protoQueryVectors(m map[string]*ingestionv1.FloatVector) map[string][]float32 {
+	if len(m) == 0 {
+		return nil
+	}
+	out := make(map[string][]float32, len(m))
+	for k, v := range m {
+		if v != nil && len(v.Values) > 0 {
+			out[k] = v.Values
+		}
+	}
+	return out
 }
 
 const maxGRPCTopK = 1000
@@ -153,14 +212,23 @@ func (s *Server) Search(ctx context.Context, req *ingestionv1.SearchRequest) (*i
 	}
 	tenant := effectiveTenant(ctx, req.CallerTenant)
 	filters := tenantFilters(tenant, req.Filters)
+	qvecs := protoQueryVectors(req.QueryVectors)
 
 	cross := req.CrossCollection || len(req.CollectionIds) > 0
 	if s.mgr != nil && (cross || (req.CollectionId != "" && req.CollectionId != collection.DefaultCollectionID)) {
 		ids := req.CollectionIds
 		if !cross {
 			ids = []string{req.CollectionId}
+			// On a single-collection search, treat query_vector as explicit for
+			// that collection so dimension mismatches fail instead of re-embedding.
+			if len(req.QueryVector) > 0 && len(qvecs[req.CollectionId]) == 0 {
+				if qvecs == nil {
+					qvecs = make(map[string][]float32, 1)
+				}
+				qvecs[req.CollectionId] = req.QueryVector
+			}
 		}
-		qe := collection.NewQueryEmbedder(req.Query, req.QueryVector)
+		qe := collection.NewQueryEmbedderWithMap(req.Query, req.QueryVector, qvecs)
 		res, err := s.searcher.SearchEmbedded(ctx, tenant, ids, req.Query, qe, filters, topK)
 		if err != nil {
 			return nil, toStatus(err)
@@ -178,6 +246,9 @@ func (s *Server) Search(ctx context.Context, req *ingestionv1.SearchRequest) (*i
 		return nil, err
 	}
 	vec := req.QueryVector
+	if len(vec) == 0 && len(qvecs) > 0 {
+		vec = qvecs[collection.DefaultCollectionID]
+	}
 	if len(vec) == 0 {
 		if s.mgr == nil {
 			return nil, status.Error(codes.InvalidArgument, "query_vector is required")
@@ -185,6 +256,12 @@ func (s *Server) Search(ctx context.Context, req *ingestionv1.SearchRequest) (*i
 		emb, err := s.mgr.GetEmbedder(collection.DefaultCollectionID)
 		if err != nil {
 			return nil, toStatus(err)
+		}
+		if embedder.IsExternal(emb) {
+			return nil, toStatus(embedder.ErrExternalEmbedder)
+		}
+		if strings.TrimSpace(req.Query) == "" {
+			return nil, status.Error(codes.InvalidArgument, "query or query_vector is required")
 		}
 		if vec, err = emb.Embed(ctx, req.Query); err != nil {
 			return nil, status.Error(codes.Unavailable, "embed query: "+err.Error())

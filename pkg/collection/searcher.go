@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"sort"
+	"strings"
 	"sync"
 
 	"github.com/efathom/yase/pkg/embedder"
@@ -257,6 +258,15 @@ func crossCollectionRRF(results []SearchResult, topK int) []SearchResult {
 // If given is non-empty it is used for every collection whose embedder produces
 // vectors of that length.
 func NewQueryEmbedder(query string, given []float32) QueryEmbedder {
+	return NewQueryEmbedderWithMap(query, given, nil)
+}
+
+// NewQueryEmbedderWithMap behaves like NewQueryEmbedder while also consulting
+// perCollection (collection ID -> pre-computed query vector) first. An explicit
+// per-collection vector always takes precedence over given and server-side
+// embedding, and fails with index.ErrDimensionMismatch if its length does not
+// match the collection's configured dimension.
+func NewQueryEmbedderWithMap(query string, given []float32, perCollection map[string][]float32) QueryEmbedder {
 	type flight struct {
 		done chan struct{}
 		vec  []float32
@@ -265,8 +275,27 @@ func NewQueryEmbedder(query string, given []float32) QueryEmbedder {
 	var mu sync.Mutex
 	flights := make(map[string]*flight)
 	return func(ctx context.Context, collectionID string, emb embedder.Embedder) ([]float32, error) {
-		if len(given) > 0 && (emb.Dimension() == 0 || emb.Dimension() == len(given)) {
-			return given, nil
+		if vec := perCollection[collectionID]; len(vec) > 0 {
+			if emb.Dimension() > 0 && len(vec) != emb.Dimension() {
+				return nil, fmt.Errorf("%w: query_vectors[%q] has %d dims, collection has %d",
+					index.ErrDimensionMismatch, collectionID, len(vec), emb.Dimension())
+			}
+			return vec, nil
+		}
+		if len(given) > 0 {
+			if emb.Dimension() == 0 || emb.Dimension() == len(given) {
+				return given, nil
+			}
+			if embedder.IsExternal(emb) || strings.TrimSpace(query) == "" {
+				return nil, fmt.Errorf("%w: query_vector has %d dims, collection %q has %d",
+					index.ErrDimensionMismatch, len(given), collectionID, emb.Dimension())
+			}
+		}
+		if embedder.IsExternal(emb) {
+			return nil, embedder.ErrExternalEmbedder
+		}
+		if strings.TrimSpace(query) == "" {
+			return nil, fmt.Errorf("%w: query or query_vector is required", ErrInvalidConfig)
 		}
 		// Pointer-safe string key (never panics on unhashable concrete embedders).
 		key := fmt.Sprintf("%T:%p:%s", emb, emb, collectionID)

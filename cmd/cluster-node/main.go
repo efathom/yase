@@ -142,11 +142,15 @@ func main() {
 		os.Exit(1)
 	}
 	defer engine.Close()
-	if st, err := engine.Reconcile(ctx, emb.EmbedBatch, 64); err != nil {
+	var reconcileEmbed func(context.Context, []string) ([][]float32, error)
+	if !embedder.IsExternal(emb) {
+		reconcileEmbed = emb.EmbedBatch
+	}
+	if st, err := engine.Reconcile(ctx, reconcileEmbed, 64); err != nil {
 		slog.Error("reconcile failed", "error", err)
 	} else {
 		slog.Info("Shard engine ready", "shard_id", sid, "dir", engineDir, "documents", st.Documents,
-			"re_embedded", st.ReEmbedded, "dropped_vectors", st.DroppedVectors)
+			"re_embedded", st.ReEmbedded, "dropped_vectors", st.DroppedVectors, "missing_vectors", st.MissingVectors)
 	}
 	if ranker := reranker.NewFromConfig(cfg.Reranker); ranker != nil {
 		engine.Reranker = ranker
@@ -310,6 +314,9 @@ func main() {
 	health := app.ServeHealth(cfg.Server.HealthPort, func(ctx context.Context) error {
 		if raftNode.LeaderAddress() == "" {
 			return fmt.Errorf("no raft leader")
+		}
+		if embedder.IsExternal(probeEmb) {
+			return nil
 		}
 		_, err := probeEmb.Embed(ctx, "ping")
 		return err

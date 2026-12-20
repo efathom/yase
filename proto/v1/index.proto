@@ -21,16 +21,26 @@ service IndexService {
   rpc DeleteDocuments(DeleteDocumentsRequest) returns (DeleteDocumentsResponse);
 }
 
+message FloatVector {
+  repeated float values = 1;
+}
+
 message IngestRequest {
   uint32 doc_id = 1;
   string text = 2;
   repeated float vector = 3;
   map<string, string> metadata = 4;
   string collection_id = 5; // target collection (empty = _default)
+  // Tenant the (unscoped, service-identity) caller acts for. Ignored when
+  // the authenticated caller is itself tenant-scoped.
+  string caller_tenant = 6;
+  // When true, the server allocates a fresh doc_id and returns it in the response.
+  bool assign_id = 7;
 }
 
 message IngestResponse {
   bool ok = 1;
+  uint32 doc_id = 2;
 }
 
 message SearchRequest {
@@ -48,6 +58,9 @@ message SearchRequest {
   // Tenant the (unscoped, service-identity) caller acts for. Ignored when
   // the authenticated caller is itself tenant-scoped.
   string caller_tenant = 8;
+  // Optional per-collection query vectors for heterogeneous cross-collection
+  // search (takes precedence over query_vector for any named collection).
+  map<string, FloatVector> query_vectors = 9;
 }
 
 message ScoredResult {

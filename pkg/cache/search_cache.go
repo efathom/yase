@@ -5,8 +5,10 @@ package cache
 import (
 	"container/list"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"fmt"
+	"math"
 	"sort"
 	"strconv"
 	"sync"
@@ -71,7 +73,13 @@ func NewSearchCache(collectionID string, maxSize int, ttl time.Duration) *Search
 
 // Get returns cached results for a query, or nil if not found/expired.
 func (c *SearchCache) Get(query string, filters map[string]string, topK int) []index.ScoredResult {
-	key := c.cacheKey(query, filters, topK)
+	return c.GetWithVector(query, nil, filters, topK)
+}
+
+// GetWithVector returns cached results for a query + optional external vector,
+// or nil if not found/expired.
+func (c *SearchCache) GetWithVector(query string, queryVec []float32, filters map[string]string, topK int) []index.ScoredResult {
+	key := c.cacheKey(query, queryVec, filters, topK)
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -104,17 +112,23 @@ func (c *SearchCache) Generation() uint64 {
 
 // Put stores search results in the cache.
 func (c *SearchCache) Put(query string, filters map[string]string, topK int, results []index.ScoredResult) {
-	c.put(query, filters, topK, results, c.currentGen(), false)
+	c.put(query, nil, filters, topK, results, c.currentGen(), false)
 }
 
 // PutIfGeneration stores results only if the cache generation has not advanced
 // since capturedGen was read.
 func (c *SearchCache) PutIfGeneration(query string, filters map[string]string, topK int, results []index.ScoredResult, capturedGen uint64) {
-	c.put(query, filters, topK, results, capturedGen, true)
+	c.put(query, nil, filters, topK, results, capturedGen, true)
 }
 
-func (c *SearchCache) put(query string, filters map[string]string, topK int, results []index.ScoredResult, gen uint64, checkGen bool) {
-	key := c.cacheKey(query, filters, topK)
+// PutIfGenerationWithVector stores results keyed by query + optional queryVec
+// only if the cache generation has not advanced since capturedGen was read.
+func (c *SearchCache) PutIfGenerationWithVector(query string, queryVec []float32, filters map[string]string, topK int, results []index.ScoredResult, capturedGen uint64) {
+	c.put(query, queryVec, filters, topK, results, capturedGen, true)
+}
+
+func (c *SearchCache) put(query string, queryVec []float32, filters map[string]string, topK int, results []index.ScoredResult, gen uint64, checkGen bool) {
+	key := c.cacheKey(query, queryVec, filters, topK)
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -161,8 +175,8 @@ func (c *SearchCache) Invalidate() {
 	c.eviction.Init()
 }
 
-func (c *SearchCache) cacheKey(query string, filters map[string]string, topK int) string {
-	// Deterministic key from collection + query + sorted filters + topK.
+func (c *SearchCache) cacheKey(query string, queryVec []float32, filters map[string]string, topK int) string {
+	// Deterministic key from collection + query + queryVec + sorted filters + topK.
 	//
 	// Each part is length-prefixed rather than joined on a separator: a filter
 	// value containing the separator could otherwise reproduce a different
@@ -174,6 +188,14 @@ func (c *SearchCache) cacheKey(query string, filters map[string]string, topK int
 
 	writePart(c.collectionID)
 	writePart(query)
+	writePart(strconv.Itoa(len(queryVec)))
+	if len(queryVec) > 0 {
+		var buf [4]byte
+		for _, v := range queryVec {
+			binary.LittleEndian.PutUint32(buf[:], math.Float32bits(v))
+			_, _ = h.Write(buf[:])
+		}
+	}
 	writePart(strconv.Itoa(topK))
 
 	keys := make([]string, 0, len(filters))

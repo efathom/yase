@@ -2,17 +2,24 @@ package gateway
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"log/slog"
+	"strings"
 	"sync/atomic"
 	"time"
 
 	"github.com/efathom/yase/pkg/auth"
 	"github.com/efathom/yase/pkg/collection"
+	"github.com/efathom/yase/pkg/embedder"
 	"github.com/efathom/yase/pkg/index"
 	ingestionv1 "github.com/efathom/yase/proto/v1"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
+
+// ErrPermissionDenied indicates the caller does not own the target resource.
+var ErrPermissionDenied = errors.New("permission denied")
 
 // CollectionAPI is the collection management surface the HTTP handlers use.
 // *collection.Manager implements it in-process; RemoteCollections implements
@@ -28,11 +35,13 @@ type CollectionAPI interface {
 	Stats(ctx context.Context, callerTenant, id string) (*collection.Stats, error)
 }
 
-// CollectionSearchBackend runs searches against named collections. The
-// backend embeds the query with each collection's own embedder.
+// CollectionSearchBackend runs searches against named collections. When
+// queryVec / queryVectors are supplied, they are used directly instead of
+// server-side embedding (required for collections with provider "external").
 type CollectionSearchBackend interface {
 	SearchCollections(ctx context.Context, callerTenant string, ids []string, cross bool,
-		query string, filters map[string]string, topK int) ([]collection.SearchResult, error)
+		query string, queryVec []float32, queryVectors map[string][]float32,
+		filters map[string]string, topK int) ([]collection.SearchResult, error)
 }
 
 // LocalCollectionSearch searches in-process collections.
@@ -41,9 +50,133 @@ type LocalCollectionSearch struct {
 }
 
 // SearchCollections implements CollectionSearchBackend.
-func (l *LocalCollectionSearch) SearchCollections(ctx context.Context, callerTenant string, ids []string, _ bool,
-	query string, filters map[string]string, topK int) ([]collection.SearchResult, error) {
-	return l.Searcher.SearchEmbedded(ctx, callerTenant, ids, query, collection.NewQueryEmbedder(query, nil), filters, topK)
+func (l *LocalCollectionSearch) SearchCollections(ctx context.Context, callerTenant string, ids []string, cross bool,
+	query string, queryVec []float32, queryVectors map[string][]float32,
+	filters map[string]string, topK int) ([]collection.SearchResult, error) {
+	qvecs := queryVectors
+	if !cross && len(ids) == 1 && len(queryVec) > 0 && len(qvecs[ids[0]]) == 0 {
+		cp := make(map[string][]float32, len(queryVectors)+1)
+		for k, v := range queryVectors {
+			cp[k] = v
+		}
+		cp[ids[0]] = queryVec
+		qvecs = cp
+	}
+	return l.Searcher.SearchEmbedded(ctx, callerTenant, ids, query,
+		collection.NewQueryEmbedderWithMap(query, queryVec, qvecs), filters, topK)
+}
+
+// IngestDocument is a single document submitted to the HTTP ingest endpoint.
+type IngestDocument struct {
+	ID       *uint32           `json:"id,omitempty"`
+	Text     string            `json:"text,omitempty"`
+	Vector   []float32         `json:"vector,omitempty"`
+	Metadata map[string]string `json:"metadata,omitempty"`
+}
+
+// DocumentIngester writes documents to a collection (locally or over gRPC).
+type DocumentIngester interface {
+	IngestDocument(ctx context.Context, callerTenant, collectionID string, doc IngestDocument) (uint32, error)
+}
+
+// LocalDocumentIngester ingests directly into in-process collections managed by Manager.
+type LocalDocumentIngester struct {
+	Manager *collection.Manager
+}
+
+// IngestDocument implements DocumentIngester.
+func (l *LocalDocumentIngester) IngestDocument(ctx context.Context, callerTenant, collectionID string, doc IngestDocument) (uint32, error) {
+	if collectionID == "" {
+		collectionID = collection.DefaultCollectionID
+	}
+	if collectionID != collection.DefaultCollectionID {
+		if _, err := l.Manager.Get(ctx, callerTenant, collectionID); err != nil {
+			return 0, err
+		}
+	}
+	eng, err := l.Manager.GetEngine(collectionID)
+	if err != nil {
+		return 0, err
+	}
+
+	vec := doc.Vector
+	if len(vec) == 0 {
+		emb, err := l.Manager.GetEmbedder(collectionID)
+		if err != nil {
+			return 0, err
+		}
+		if embedder.IsExternal(emb) {
+			return 0, embedder.ErrExternalEmbedder
+		}
+		if strings.TrimSpace(doc.Text) == "" {
+			return 0, fmt.Errorf("%w: vector or text is required", collection.ErrInvalidConfig)
+		}
+		vec, err = emb.Embed(ctx, doc.Text)
+		if err != nil {
+			return 0, fmt.Errorf("embed document: %w", err)
+		}
+	}
+
+	var docID uint32
+	if doc.ID == nil {
+		docID, err = eng.NextID()
+		if err != nil {
+			return 0, err
+		}
+	} else {
+		docID = *doc.ID
+		if callerTenant != "" {
+			existing, err := eng.GetDocumentsByIDs(ctx, []uint32{docID})
+			if err != nil {
+				return 0, err
+			}
+			if d, ok := existing[docID]; ok && d.Metadata[auth.TenantField] != callerTenant {
+				return 0, fmt.Errorf("%w: document id belongs to another tenant", ErrPermissionDenied)
+			}
+		}
+	}
+
+	meta := make(map[string]string, len(doc.Metadata)+1)
+	for k, v := range doc.Metadata {
+		meta[k] = v
+	}
+	if callerTenant != "" {
+		meta[auth.TenantField] = callerTenant
+	}
+	if err := eng.Ingest(ctx, index.Document{
+		ID:       docID,
+		Text:     doc.Text,
+		Vector:   vec,
+		Metadata: meta,
+	}); err != nil {
+		return 0, err
+	}
+	return docID, nil
+}
+
+// RemoteDocumentIngester forwards HTTP document writes to IndexService.Ingest.
+type RemoteDocumentIngester struct {
+	Client ingestionv1.IndexServiceClient
+}
+
+// IngestDocument implements DocumentIngester.
+func (r *RemoteDocumentIngester) IngestDocument(ctx context.Context, callerTenant, collectionID string, doc IngestDocument) (uint32, error) {
+	req := &ingestionv1.IngestRequest{
+		Text:         doc.Text,
+		Vector:       doc.Vector,
+		Metadata:     doc.Metadata,
+		CollectionId: collectionID,
+		CallerTenant: callerTenant,
+		AssignId:     doc.ID == nil,
+	}
+	if doc.ID != nil {
+		req.DocId = *doc.ID
+	}
+	resp, err := r.Client.Ingest(ctx, req)
+	if err != nil {
+		return 0, fromStatus(err)
+	}
+	return resp.DocId, nil
 }
 
 // tenantOf returns the authenticated tenant of an HTTP request context.
@@ -74,6 +207,8 @@ func fromStatus(err error) error {
 		sentinel = collection.ErrDefaultDelete
 	case codes.InvalidArgument:
 		sentinel = collection.ErrInvalidConfig
+	case codes.PermissionDenied:
+		sentinel = ErrPermissionDenied
 	default:
 		return err
 	}
@@ -169,9 +304,31 @@ type RemoteCollectionSearch struct {
 
 // SearchCollections implements CollectionSearchBackend.
 func (r *RemoteCollectionSearch) SearchCollections(ctx context.Context, callerTenant string, ids []string, cross bool,
-	query string, filters map[string]string, topK int) ([]collection.SearchResult, error) {
-	req := &ingestionv1.SearchRequest{Query: query, Filters: filters, TopK: int32(topK),
-		CallerTenant: callerTenant, CollectionIds: ids, CrossCollection: cross}
+	query string, queryVec []float32, queryVectors map[string][]float32,
+	filters map[string]string, topK int) ([]collection.SearchResult, error) {
+	var protoVecs map[string]*ingestionv1.FloatVector
+	if len(queryVectors) > 0 {
+		protoVecs = make(map[string]*ingestionv1.FloatVector, len(queryVectors))
+		for k, v := range queryVectors {
+			if len(v) > 0 {
+				protoVecs[k] = &ingestionv1.FloatVector{Values: v}
+			}
+		}
+	}
+	req := &ingestionv1.SearchRequest{
+		Query:           query,
+		QueryVector:     queryVec,
+		QueryVectors:    protoVecs,
+		Filters:         filters,
+		TopK:            int32(topK),
+		CallerTenant:    callerTenant,
+		CollectionIds:   ids,
+		CrossCollection: cross,
+	}
+	if !cross && len(ids) == 1 {
+		req.CollectionId = ids[0]
+		req.CollectionIds = nil
+	}
 	resp, err := r.Client.Search(ctx, req)
 	if err != nil {
 		return nil, fromStatus(err)
@@ -203,7 +360,7 @@ func (s *RemoteSearcher) HybridSearch(ctx context.Context, textQuery string, que
 		CallerTenant: tenantOf(ctx),
 	})
 	if err != nil {
-		return nil, err
+		return nil, fromStatus(err)
 	}
 	results := make([]index.ScoredResult, len(resp.Results))
 	for i, r := range resp.Results {

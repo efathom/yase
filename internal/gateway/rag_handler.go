@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -10,12 +11,15 @@ import (
 	"time"
 
 	"github.com/efathom/yase/pkg/auth"
+	"github.com/efathom/yase/pkg/collection"
+	"github.com/efathom/yase/pkg/embedder"
 	"github.com/efathom/yase/pkg/index"
 )
 
 // RAGRequest is the JSON body for POST /v1/rag.
 type RAGRequest struct {
-	Query       string            `json:"query"`
+	Query       string            `json:"query,omitempty"`
+	QueryVector []float32         `json:"query_vector,omitempty"`
 	Filters     map[string]string `json:"filters,omitempty"`
 	TopK        int               `json:"top_k"`
 	IncludeText bool              `json:"include_text"`
@@ -55,7 +59,7 @@ func (h *Handler) handleRAG(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, RAGResponse{Status: "error: invalid JSON"})
 		return
 	}
-	if errMsg := validateQuery(req.Query); errMsg != "" {
+	if errMsg := validateSearchInput(req.Query, req.QueryVector, nil); errMsg != "" {
 		writeJSON(w, http.StatusBadRequest, RAGResponse{Status: "error: " + errMsg})
 		return
 	}
@@ -69,11 +73,19 @@ func (h *Handler) handleRAG(w http.ResponseWriter, r *http.Request) {
 		req.TopK = maxTopK
 	}
 
-	// Embed query
-	queryVec, err := h.Embedder.Embed(r.Context(), req.Query)
-	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, RAGResponse{Status: "error: embedding failed"})
-		return
+	// Use caller-supplied query_vector when provided; otherwise embed text.
+	queryVec := req.QueryVector
+	if len(queryVec) == 0 {
+		if embedder.IsExternal(h.Embedder) {
+			writeJSON(w, http.StatusBadRequest, RAGResponse{Status: "error: " + embedder.ErrExternalEmbedder.Error()})
+			return
+		}
+		var err error
+		queryVec, err = h.Embedder.Embed(r.Context(), req.Query)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, RAGResponse{Status: "error: embedding failed"})
+			return
+		}
 	}
 
 	// Hybrid search — tenant scoping is forced here and cannot be overridden
@@ -81,6 +93,10 @@ func (h *Handler) handleRAG(w http.ResponseWriter, r *http.Request) {
 	filters := auth.InjectTenantFilter(auth.FromContext(r.Context()), req.Filters)
 	scored, err := h.Searcher.HybridSearch(r.Context(), req.Query, queryVec, filters, req.TopK)
 	if err != nil {
+		if errors.Is(err, index.ErrDimensionMismatch) || errors.Is(err, index.ErrInvalidVector) || errors.Is(err, collection.ErrInvalidConfig) {
+			writeJSON(w, http.StatusBadRequest, RAGResponse{Status: "error: invalid search request"})
+			return
+		}
 		writeJSON(w, http.StatusInternalServerError, RAGResponse{Status: "error: search failed"})
 		return
 	}
