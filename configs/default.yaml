@@ -82,6 +82,11 @@ embedder:
   # dimension: 1536
   # base_url: https://api.openai.com/v1
   # api_key: sk-...
+  #
+  # To supply pre-computed embeddings from callers (no server-side embedder):
+  # provider: external
+  # dimension: 1536
+  # model: ""  # optional label; collections with matching model + dim share pooled fusion
 
 collections:
   base_path: /data/yase/collections
