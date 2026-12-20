@@ -60,6 +60,7 @@ func genName(g int) string { return fmt.Sprintf("%s%06d", genPrefix, g) }
 func (s *engineStore) genDir(g int) string    { return filepath.Join(s.dir, genName(g)) }
 func (s *engineStore) arenaPath(g int) string { return filepath.Join(s.genDir(g), arenaFile) }
 func (s *engineStore) snapPath(g int) string  { return filepath.Join(s.genDir(g), snapshotFile) }
+func (s *engineStore) walPath(g int) string   { return filepath.Join(s.genDir(g), walFile) }
 
 func (s *engineStore) readCurrent() (int, bool, error) {
 	b, err := os.ReadFile(filepath.Join(s.dir, currentFile))
@@ -164,6 +165,12 @@ func OpenHybridEngine(cfg EngineConfig) (*HybridEngine, error) {
 		he.Close()
 		return nil, fmt.Errorf("write %s: %w", currentFile, err)
 	}
+	wal, err := openVectorWAL(store.walPath(gen), he.VecDim)
+	if err != nil {
+		he.Close()
+		return nil, err
+	}
+	he.wal = wal
 	store.removeStaleGenerations(gen)
 	return he, nil
 }
@@ -183,6 +190,18 @@ func loadGeneration(store *engineStore, gen int, bs *BlugeStore, hnswCfg hnsw.Co
 		arena.Close()
 		return nil, err
 	}
+	replayed, err := he.replayWAL(store.walPath(gen))
+	if err != nil {
+		arena.Close()
+		return nil, fmt.Errorf("replay wal: %w", err)
+	}
+	he.walReplayed = replayed
+	wal, err := openVectorWAL(store.walPath(gen), he.VecDim)
+	if err != nil {
+		arena.Close()
+		return nil, err
+	}
+	he.wal = wal
 	*store = *he.store
 	return he, nil
 }
@@ -211,7 +230,15 @@ func (he *HybridEngine) checkpointLocked(g int) error {
 	if err := fa.Sync(); err != nil {
 		return fmt.Errorf("arena sync: %w", err)
 	}
-	return writeAtomicFile(he.store.snapPath(g), he.writeSnapshot)
+	if err := writeAtomicFile(he.store.snapPath(g), he.writeSnapshot); err != nil {
+		return err
+	}
+	if he.wal != nil {
+		if err := he.wal.Truncate(); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // SaveSnapshot is retained for callers of the earlier API; it is Checkpoint.

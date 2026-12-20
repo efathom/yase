@@ -8,6 +8,9 @@ service IndexService {
   // Ingest adds a document to the hybrid index (Bluge + HNSW-IF).
   rpc Ingest(IngestRequest) returns (IngestResponse);
 
+  // IngestBatch atomically adds a batch of documents to a collection in one RPC.
+  rpc IngestBatch(IndexIngestBatchRequest) returns (IndexIngestBatchResponse);
+
   // Search executes a hybrid BM25 + semantic search with RRF fusion.
   rpc Search(SearchRequest) returns (SearchResponse);
 
@@ -36,11 +39,37 @@ message IngestRequest {
   string caller_tenant = 6;
   // When true, the server allocates a fresh doc_id and returns it in the response.
   bool assign_id = 7;
+  // When true, fsync the vector WAL before returning.
+  bool sync = 8;
 }
 
 message IngestResponse {
   bool ok = 1;
   uint32 doc_id = 2;
+}
+
+message IndexIngestItem {
+  uint32 doc_id = 1;
+  bool assign_id = 2;
+  string text = 3;
+  repeated float vector = 4;
+  map<string, string> metadata = 5;
+}
+
+message IndexIngestBatchRequest {
+  string collection_id = 1; // target collection (empty = _default)
+  // Tenant the (unscoped, service-identity) caller acts for. Ignored when
+  // the authenticated caller is itself tenant-scoped.
+  string caller_tenant = 2;
+  repeated IndexIngestItem documents = 3;
+  // When true, fsync the vector WAL before returning.
+  bool sync = 4;
+}
+
+message IndexIngestBatchResponse {
+  bool ok = 1;
+  int32 indexed = 2;
+  repeated uint32 doc_ids = 3;
 }
 
 message SearchRequest {

@@ -148,17 +148,33 @@ func (c *Client) CrossCollectionSearch(ctx context.Context, req CrossCollectionS
 
 // IndexDocuments indexes one or more documents into the _default collection.
 func (c *Client) IndexDocuments(ctx context.Context, docs ...Document) (*IngestResponse, error) {
-	var resp IngestResponse
-	if err := c.doJSON(ctx, "POST", "/v1/documents", map[string]any{"documents": docs}, &resp); err != nil {
-		return nil, err
-	}
-	return &resp, nil
+	return c.indexDocuments(ctx, "/v1/documents", docs, false)
+}
+
+// IndexDocumentsSync indexes one or more documents into _default and fsyncs
+// the vector WAL before returning.
+func (c *Client) IndexDocumentsSync(ctx context.Context, docs ...Document) (*IngestResponse, error) {
+	return c.indexDocuments(ctx, "/v1/documents", docs, true)
 }
 
 // IndexCollectionDocuments indexes one or more documents into a specific collection.
 func (c *Client) IndexCollectionDocuments(ctx context.Context, collectionID string, docs ...Document) (*IngestResponse, error) {
+	return c.indexDocuments(ctx, "/v1/collections/"+collectionID+"/documents", docs, false)
+}
+
+// IndexCollectionDocumentsSync indexes one or more documents into a specific
+// collection and fsyncs the vector WAL before returning.
+func (c *Client) IndexCollectionDocumentsSync(ctx context.Context, collectionID string, docs ...Document) (*IngestResponse, error) {
+	return c.indexDocuments(ctx, "/v1/collections/"+collectionID+"/documents", docs, true)
+}
+
+func (c *Client) indexDocuments(ctx context.Context, path string, docs []Document, sync bool) (*IngestResponse, error) {
 	var resp IngestResponse
-	if err := c.doJSON(ctx, "POST", "/v1/collections/"+collectionID+"/documents", map[string]any{"documents": docs}, &resp); err != nil {
+	body := map[string]any{"documents": docs}
+	if sync {
+		body["sync"] = true
+	}
+	if err := c.doJSON(ctx, "POST", path, body, &resp); err != nil {
 		return nil, err
 	}
 	return &resp, nil
