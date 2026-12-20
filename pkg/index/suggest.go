@@ -12,6 +12,15 @@ import (
 // tenant's documents by supplying it themselves.
 const TenantField = "_tenant"
 
+// ACLField is the reserved metadata field carrying comma-separated document-level
+// access principals (e.g. "user:alice,group:eng" or "*" for tenant-public).
+const ACLField = "_acl"
+
+// ACLPublic marks a document as accessible to any authenticated caller within
+// its owning tenant. Documents without an explicit _acl field are indexed with
+// this principal automatically.
+const ACLPublic = "*"
+
 // globalPartition holds terms from documents carrying no tenant metadata.
 // It is reachable only by callers that supply no tenant filter.
 const globalPartition = ""

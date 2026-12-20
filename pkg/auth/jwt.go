@@ -23,6 +23,7 @@ type JWTConfig struct {
 	Audience    string `json:"audience" yaml:"audience"`         // expected audience claim
 	TenantClaim string `json:"tenant_claim" yaml:"tenant_claim"` // JWT claim containing tenant ID (default "tenant_id")
 	RolesClaim  string `json:"roles_claim" yaml:"roles_claim"`   // JWT claim containing roles (default "roles")
+	GroupsClaim string `json:"groups_claim" yaml:"groups_claim"` // JWT claim containing ACL groups (default "groups")
 
 	// DefaultRoles are granted when the token carries no roles claim. Empty
 	// by default: a token that asserts no authority receives none.
@@ -51,6 +52,7 @@ type JWTAuthenticator struct {
 	audience      string
 	tenantClaim   string
 	rolesClaim    string
+	groupsClaim   string
 	defaultRoles  []string
 	requireTenant bool
 }
@@ -65,6 +67,10 @@ func NewJWTAuthenticator(cfg JWTConfig) *JWTAuthenticator {
 	if rolesClaim == "" {
 		rolesClaim = "roles"
 	}
+	groupsClaim := cfg.GroupsClaim
+	if groupsClaim == "" {
+		groupsClaim = "groups"
+	}
 	return &JWTAuthenticator{
 		secret:        []byte(cfg.Secret),
 		publicKey:     cfg.PublicKey,
@@ -73,6 +79,7 @@ func NewJWTAuthenticator(cfg JWTConfig) *JWTAuthenticator {
 		audience:      cfg.Audience,
 		tenantClaim:   tenantClaim,
 		rolesClaim:    rolesClaim,
+		groupsClaim:   groupsClaim,
 		defaultRoles:  cfg.DefaultRoles,
 		requireTenant: cfg.RequireTenant,
 	}
@@ -182,9 +189,26 @@ func (j *JWTAuthenticator) Authenticate(ctx context.Context, token string) (*Aut
 		roles = j.defaultRoles
 	}
 
+	var groups []string
+	switch g := claims[j.groupsClaim].(type) {
+	case []interface{}:
+		for _, v := range g {
+			if s, ok := v.(string); ok && s != "" {
+				groups = append(groups, s)
+			}
+		}
+	case string:
+		for _, s := range strings.Split(g, ",") {
+			if s = strings.TrimSpace(s); s != "" {
+				groups = append(groups, s)
+			}
+		}
+	}
+
 	return &AuthContext{
 		TenantID: tenantID,
 		UserID:   userID,
+		Groups:   groups,
 		Roles:    roles,
 		Scopes:   scopesFromRoles(roles),
 	}, nil

@@ -8,29 +8,12 @@ import (
 	"sync"
 	"time"
 
+	"github.com/efathom/yase/pkg/metrics"
 	ingestionv1 "github.com/efathom/yase/proto/v1"
-	"github.com/prometheus/client_golang/prometheus"
-	"github.com/prometheus/client_golang/prometheus/promauto"
 )
 
 // ErrPoolStopped is returned when Submit is called after Stop.
 var ErrPoolStopped = errors.New("worker pool stopped")
-
-var (
-	poolQueueDepth = promauto.NewGauge(prometheus.GaugeOpts{
-		Namespace: "yase",
-		Subsystem: "worker_pool",
-		Name:      "queue_depth",
-		Help:      "Current number of jobs in the worker pool queue.",
-	})
-
-	poolJobsProcessed = promauto.NewCounterVec(prometheus.CounterOpts{
-		Namespace: "yase",
-		Subsystem: "worker_pool",
-		Name:      "jobs_processed_total",
-		Help:      "Total number of jobs processed by the worker pool.",
-	}, []string{"status"})
-)
 
 // EventBroker abstracts message production (e.g., Kafka).
 type EventBroker interface {
@@ -114,12 +97,12 @@ func (p *Pool) processJob(job Job) {
 	defer func() {
 		if r := recover(); r != nil {
 			slog.Error("worker panic recovered", "panic", r)
-			poolJobsProcessed.WithLabelValues("panic").Inc()
+			metrics.DocumentsIngested.WithLabelValues("panic").Inc()
 			sendAck(job, Ack{URL: job.Record.GetUrl(), Status: "ERROR", Err: errors.New("internal worker panic")})
 		}
 	}()
 
-	poolQueueDepth.Dec()
+	metrics.WorkerPoolQueueDepth.Dec()
 
 	// Use a detached context with a deadline for producing — the original
 	// request context may be canceled after the gRPC response is sent, but
@@ -129,7 +112,7 @@ func (p *Pool) processJob(job Job) {
 	// Skip expired jobs only when the caller is waiting on AckCh.
 	if job.AckCh != nil && job.Ctx.Err() != nil {
 		cancel()
-		poolJobsProcessed.WithLabelValues("skipped").Inc()
+		metrics.DocumentsIngested.WithLabelValues("skipped").Inc()
 		sendAck(job, Ack{URL: job.Record.GetUrl(), Status: "SKIPPED", Err: job.Ctx.Err()})
 		return
 	}
@@ -138,12 +121,12 @@ func (p *Pool) processJob(job Job) {
 	cancel()
 	if err != nil {
 		slog.Error("worker failed to produce record", "url", job.Record.GetUrl(), "error", err)
-		poolJobsProcessed.WithLabelValues("error").Inc()
+		metrics.DocumentsIngested.WithLabelValues("error").Inc()
 		sendAck(job, Ack{URL: job.Record.GetUrl(), Status: "ERROR", Err: err})
 		return
 	}
 
-	poolJobsProcessed.WithLabelValues("success").Inc()
+	metrics.DocumentsIngested.WithLabelValues("success").Inc()
 	sendAck(job, Ack{URL: job.Record.GetUrl(), Status: "OK"})
 }
 
@@ -166,7 +149,7 @@ func (p *Pool) SubmitWithDone(ctx context.Context, record *ingestionv1.CrawlReco
 	case <-ctx.Done():
 		return ctx.Err()
 	case p.jobs <- job:
-		poolQueueDepth.Inc()
+		metrics.WorkerPoolQueueDepth.Inc()
 		return nil
 	}
 }

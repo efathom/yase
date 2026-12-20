@@ -48,7 +48,11 @@ func main() {
 	}); err != nil {
 		slog.Warn("tracing setup failed", "error", err)
 	} else {
-		defer func() { _ = shutdownTracing(context.Background()) }()
+		defer func() {
+			tctx, tcancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer tcancel()
+			_ = shutdownTracing(tctx)
+		}()
 	}
 
 	// Start Prometheus metrics endpoint on separate port

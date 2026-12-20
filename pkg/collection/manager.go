@@ -761,6 +761,13 @@ func (m *Manager) resolveEmbedder(cfg CollectionConfig) (embedder.Embedder, erro
 			APIKey:    cfg.Embedder.APIKey,
 			Dimension: dim,
 		}
+		if m.globalCfg != nil {
+			embCfg.Timeout = m.globalCfg.Embedder.Timeout
+			embCfg.CacheSize = m.globalCfg.Embedder.CacheSize
+			embCfg.SendDimensions = m.globalCfg.Embedder.SendDimensions
+			embCfg.EndpointPath = m.globalCfg.Embedder.EndpointPath
+			embCfg.AuthHeader = m.globalCfg.Embedder.AuthHeader
+		}
 		return embedder.NewFromConfig(embCfg)
 	}
 	if m.globalCfg != nil {

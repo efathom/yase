@@ -231,6 +231,7 @@ func (d *IndexingDaemon) process(ctx context.Context, msg kafka.Message) bool {
 		}
 		if err = d.handler(ctx, msg); err == nil {
 			metrics.IndexedMessagesTotal.WithLabelValues("ok").Inc()
+			metrics.KafkaMessagesConsumed.WithLabelValues(d.topic, "ok").Inc()
 			return true
 		}
 		if ctx.Err() != nil {
@@ -257,6 +258,7 @@ func (d *IndexingDaemon) process(ctx context.Context, msg kafka.Message) bool {
 // never committed (and therefore never lost) while the DLQ is unavailable.
 func (d *IndexingDaemon) deadLetter(ctx context.Context, msg kafka.Message, cause error) bool {
 	metrics.IndexedMessagesTotal.WithLabelValues("dead_lettered").Inc()
+	metrics.KafkaMessagesConsumed.WithLabelValues(d.topic, "dead_lettered").Inc()
 	slog.Error("indexer: dead-lettering message",
 		"partition", msg.Partition, "offset", msg.Offset, "key", string(msg.Key), "error", cause)
 	if d.dlq == nil {

@@ -13,6 +13,7 @@ type APIKeyEntry struct {
 	Key      string   `json:"key" yaml:"key"`
 	TenantID string   `json:"tenant_id" yaml:"tenant_id"`
 	UserID   string   `json:"user_id,omitempty" yaml:"user_id"`
+	Groups   []string `json:"groups,omitempty" yaml:"groups"`
 	Roles    []string `json:"roles" yaml:"roles"`
 	Scopes   []string `json:"scopes,omitempty" yaml:"scopes"`
 }
@@ -41,6 +42,7 @@ func NewAPIKeyAuthenticator(entries []APIKeyEntry) *APIKeyAuthenticator {
 		cp := APIKeyEntry{
 			TenantID: e.TenantID,
 			UserID:   e.UserID,
+			Groups:   append([]string(nil), e.Groups...),
 			Roles:    append([]string(nil), e.Roles...),
 			Scopes:   append([]string(nil), e.Scopes...),
 		}
@@ -75,6 +77,7 @@ func (a *APIKeyAuthenticator) Authenticate(_ context.Context, token string) (*Au
 	return &AuthContext{
 		TenantID: matched.TenantID,
 		UserID:   matched.UserID,
+		Groups:   append([]string(nil), matched.Groups...),
 		Roles:    matched.Roles,
 		Scopes:   scopes,
 	}, nil
@@ -86,6 +89,7 @@ func (a *APIKeyAuthenticator) AddKey(entry APIKeyEntry) {
 	cp := APIKeyEntry{
 		TenantID: entry.TenantID,
 		UserID:   entry.UserID,
+		Groups:   append([]string(nil), entry.Groups...),
 		Roles:    append([]string(nil), entry.Roles...),
 		Scopes:   append([]string(nil), entry.Scopes...),
 	}

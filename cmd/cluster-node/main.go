@@ -163,7 +163,11 @@ func main() {
 
 	// ── Kafka consumer → indexing pipeline ──
 	wasmEngine := pipeline.NewWasmEngine(ctx)
-	defer wasmEngine.Close(ctx)
+	defer func() {
+		wctx, wcancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer wcancel()
+		_ = wasmEngine.Close(wctx)
+	}()
 
 	pipelineHandler := glue.NewPipelineHandler(emb, engine, wasmEngine, 0.75)
 	pipelineHandler.Accept = func(r *ingestionv1.CrawlRecord) bool {

@@ -14,6 +14,7 @@ import (
 	"github.com/efathom/yase/pkg/collection"
 	"github.com/efathom/yase/pkg/embedder"
 	"github.com/efathom/yase/pkg/index"
+	"github.com/efathom/yase/pkg/tracing"
 )
 
 // RAGRequest is the JSON body for POST /v1/rag.
@@ -52,6 +53,9 @@ type RAGSearcher interface {
 }
 
 func (h *Handler) handleRAG(w http.ResponseWriter, r *http.Request) {
+	ctx, span := tracing.StartSpan(r.Context(), "gateway.rag")
+	defer span.End()
+	r = r.WithContext(ctx)
 	start := time.Now()
 
 	var req RAGRequest

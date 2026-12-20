@@ -64,6 +64,15 @@ func NewFromConfig(cfg config.EmbedderConfig) (Embedder, error) {
 		if baseURL != "" && baseURL != "https://api.openai.com" {
 			opts = append(opts, WithBaseURL(baseURL))
 		}
+		if cfg.EndpointPath != "" {
+			opts = append(opts, WithEndpointPath(cfg.EndpointPath))
+		}
+		if cfg.AuthHeader != "" {
+			opts = append(opts, WithAuthHeader(cfg.AuthHeader, ""))
+		}
+		if cfg.SendDimensions {
+			opts = append(opts, WithSendDimensions(true))
+		}
 		if cfg.Timeout > 0 {
 			opts = append(opts, WithHTTPClient(&http.Client{Timeout: cfg.Timeout}))
 		}

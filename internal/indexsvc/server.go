@@ -12,6 +12,7 @@ import (
 	"github.com/efathom/yase/pkg/collection"
 	"github.com/efathom/yase/pkg/embedder"
 	"github.com/efathom/yase/pkg/index"
+	"github.com/efathom/yase/pkg/tracing"
 	ingestionv1 "github.com/efathom/yase/proto/v1"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -197,6 +198,8 @@ const maxGRPCIngestBatch = 1000
 // single RPC. Missing vectors are embedded in one EmbedBatch call for managed
 // collections and rejected with InvalidArgument for "external" collections.
 func (s *Server) IngestBatch(ctx context.Context, req *ingestionv1.IndexIngestBatchRequest) (*ingestionv1.IndexIngestBatchResponse, error) {
+	ctx, span := tracing.StartSpan(ctx, "indexsvc.ingest_batch")
+	defer span.End()
 	if ac := auth.FromContext(ctx); ac != nil && !ac.HasScope("ingest") {
 		return nil, status.Error(codes.PermissionDenied, "ingest scope required")
 	}
@@ -340,6 +343,8 @@ const maxGRPCGetDocs = 1000
 // Search executes a hybrid BM25 + semantic search on one collection, or on
 // several when cross_collection is set.
 func (s *Server) Search(ctx context.Context, req *ingestionv1.SearchRequest) (*ingestionv1.SearchResponse, error) {
+	ctx, span := tracing.StartSpan(ctx, "indexsvc.search")
+	defer span.End()
 	topK := int(req.TopK)
 	if topK <= 0 {
 		topK = 10

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/efathom/yase/pkg/connector"
@@ -24,6 +25,15 @@ func TestJiraConnectorE2E(t *testing.T) {
 			})
 
 		case "/rest/api/3/search":
+			jql := r.URL.Query().Get("jql")
+			if strings.Contains(jql, "AND ORDER BY") {
+				t.Errorf("invalid JQL syntax: %q", jql)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			if !strings.Contains(jql, "project IN (BUG)") {
+				t.Errorf("expected project filter in JQL, got %q", jql)
+			}
 			json.NewEncoder(w).Encode(map[string]interface{}{
 				"total": 2,
 				"issues": []map[string]interface{}{

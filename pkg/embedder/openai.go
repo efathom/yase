@@ -11,16 +11,23 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/efathom/yase/pkg/tracing"
 )
 
-// OpenAIEmbedder calls the OpenAI embeddings API with retry and batching.
+// OpenAIEmbedder calls OpenAI-compatible embeddings APIs (OpenAI, TEI, Ollama,
+// Azure OpenAI, vLLM, LiteLLM) with retry and batching.
 type OpenAIEmbedder struct {
-	apiKey     string
-	model      string
-	dim        int
-	baseURL    string
-	maxBatch   int
-	httpClient *http.Client
+	apiKey         string
+	model          string
+	dim            int
+	sendDimensions bool
+	baseURL        string
+	endpointPath   string
+	authHeader     string
+	authPrefix     string
+	maxBatch       int
+	httpClient     *http.Client
 }
 
 // OpenAIOption configures an OpenAIEmbedder.
@@ -29,6 +36,37 @@ type OpenAIOption func(*OpenAIEmbedder)
 // WithBaseURL overrides the default OpenAI API base URL (useful for testing).
 func WithBaseURL(url string) OpenAIOption {
 	return func(o *OpenAIEmbedder) { o.baseURL = strings.TrimRight(url, "/") }
+}
+
+// WithEndpointPath overrides the embeddings endpoint path (default "/v1/embeddings").
+// Useful for providers such as Azure OpenAI ("/openai/deployments/{id}/embeddings?api-version=...").
+func WithEndpointPath(path string) OpenAIOption {
+	return func(o *OpenAIEmbedder) {
+		if path != "" {
+			if !strings.HasPrefix(path, "/") {
+				path = "/" + path
+			}
+			o.endpointPath = path
+		}
+	}
+}
+
+// WithAuthHeader overrides the HTTP auth header name and value prefix
+// (default "Authorization", "Bearer "). For Azure OpenAI pass ("api-key", "").
+func WithAuthHeader(headerName, prefix string) OpenAIOption {
+	return func(o *OpenAIEmbedder) {
+		if headerName != "" {
+			o.authHeader = headerName
+			o.authPrefix = prefix
+		}
+	}
+}
+
+// WithSendDimensions includes the "dimensions" field in the embeddings JSON
+// request body (supported by OpenAI text-embedding-3-* models for Matryoshka
+// dimension reduction).
+func WithSendDimensions(enabled bool) OpenAIOption {
+	return func(o *OpenAIEmbedder) { o.sendDimensions = enabled }
 }
 
 // WithHTTPClient overrides the default HTTP client.
@@ -49,11 +87,14 @@ func WithMaxBatch(n int) OpenAIOption {
 // Model examples: "text-embedding-3-small" (1536-dim), "text-embedding-3-large" (3072-dim).
 func NewOpenAIEmbedder(apiKey, model string, dim int, opts ...OpenAIOption) *OpenAIEmbedder {
 	e := &OpenAIEmbedder{
-		apiKey:   apiKey,
-		model:    model,
-		dim:      dim,
-		baseURL:  "https://api.openai.com",
-		maxBatch: 2048,
+		apiKey:       apiKey,
+		model:        model,
+		dim:          dim,
+		baseURL:      "https://api.openai.com",
+		endpointPath: "/v1/embeddings",
+		authHeader:   "Authorization",
+		authPrefix:   "Bearer ",
+		maxBatch:     2048,
 		httpClient: &http.Client{
 			Timeout: 60 * time.Second,
 		},
@@ -65,8 +106,9 @@ func NewOpenAIEmbedder(apiKey, model string, dim int, opts ...OpenAIOption) *Ope
 }
 
 type embeddingRequest struct {
-	Model string   `json:"model"`
-	Input []string `json:"input"`
+	Model      string   `json:"model"`
+	Input      []string `json:"input"`
+	Dimensions int      `json:"dimensions,omitempty"`
 }
 
 type embeddingResponse struct {
@@ -91,6 +133,9 @@ func (o *OpenAIEmbedder) Embed(ctx context.Context, text string) ([]float32, err
 // EmbedBatch sends texts to the OpenAI embeddings API in batches of up to 2048.
 // Retries on 429 and 5xx with exponential backoff + jitter.
 func (o *OpenAIEmbedder) EmbedBatch(ctx context.Context, texts []string) ([][]float32, error) {
+	ctx, span := tracing.StartSpan(ctx, "embedder.embed_batch")
+	defer span.End()
+
 	result := make([][]float32, len(texts))
 
 	for start := 0; start < len(texts); start += o.maxBatch {
@@ -129,6 +174,9 @@ type indexedVec struct {
 
 func (o *OpenAIEmbedder) callAPI(ctx context.Context, texts []string) ([]indexedVec, error) {
 	reqBody := embeddingRequest{Model: o.model, Input: texts}
+	if o.sendDimensions && o.dim > 0 {
+		reqBody.Dimensions = o.dim
+	}
 	bodyBytes, err := json.Marshal(reqBody)
 	if err != nil {
 		return nil, fmt.Errorf("marshal: %w", err)
@@ -147,12 +195,14 @@ func (o *OpenAIEmbedder) callAPI(ctx context.Context, texts []string) ([]indexed
 			}
 		}
 
-		req, err := http.NewRequestWithContext(ctx, "POST", o.baseURL+"/v1/embeddings", bytes.NewReader(bodyBytes))
+		req, err := http.NewRequestWithContext(ctx, "POST", o.baseURL+o.endpointPath, bytes.NewReader(bodyBytes))
 		if err != nil {
 			return nil, fmt.Errorf("new request: %w", err)
 		}
 		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Authorization", "Bearer "+o.apiKey)
+		if o.apiKey != "" {
+			req.Header.Set(o.authHeader, o.authPrefix+o.apiKey)
+		}
 
 		resp, err := o.httpClient.Do(req)
 		if err != nil {

@@ -30,13 +30,19 @@ func NewKafkaProducer(cfg config.KafkaConfig) *KafkaProducer {
 	if batchTimeout <= 0 {
 		batchTimeout = 10 * time.Millisecond
 	}
+	requiredAcks := kafka.RequiredAcks(cfg.RequiredAcks)
+	if requiredAcks == 0 {
+		// Default to RequireAll (-1) instead of kafka-go's RequireNone (0) so
+		// callers omitting RequiredAcks never silently lose messages.
+		requiredAcks = kafka.RequireAll
+	}
 
 	return &KafkaProducer{
 		writer: &kafka.Writer{
 			Addr:         kafka.TCP(cfg.Brokers...),
 			Topic:        cfg.Topic,
 			Balancer:     &kafka.Murmur2Balancer{},
-			RequiredAcks: kafka.RequiredAcks(cfg.RequiredAcks),
+			RequiredAcks: requiredAcks,
 			BatchSize:    batchSize,
 			BatchTimeout: batchTimeout,
 			WriteTimeout: 30 * time.Second,

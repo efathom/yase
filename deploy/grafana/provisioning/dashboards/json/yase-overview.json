@@ -160,7 +160,7 @@
       "gridPos": { "h": 8, "w": 24, "x": 0, "y": 24 },
       "targets": [
         {
-          "expr": "histogram_quantile(0.95, sum(rate(yase_crawler_fetch_duration_seconds_bucket[5m])) by (le, domain))",
+          "expr": "histogram_quantile(0.95, sum(rate(yase_crawler_fetch_duration_seconds_bucket[5m])) by (le))",
           "legendFormat": "{{domain}} P95"
         }
       ],

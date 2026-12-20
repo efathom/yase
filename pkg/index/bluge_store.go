@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strconv"
+	"strings"
 
 	"github.com/blugelabs/bluge"
 	blugeindex "github.com/blugelabs/bluge/index"
@@ -62,11 +63,26 @@ func parseDocID(s string) (uint32, bool) {
 func buildDocument(docID string, content string, metadata map[string]string) *bluge.Document {
 	doc := bluge.NewDocument(docID)
 	doc.AddField(bluge.NewTextField(fieldContent, content).StoreValue().SearchTermPositions())
+	hasACL := false
 	for k, v := range metadata {
 		if isReservedField(k) {
 			continue
 		}
+		if k == ACLField {
+			// Store the raw ACL list once and index each principal as a keyword term.
+			doc.AddField(bluge.NewStoredOnlyField(ACLField, []byte(v)))
+			for _, part := range strings.Split(v, ",") {
+				if p := strings.TrimSpace(part); p != "" {
+					doc.AddField(bluge.NewKeywordField(ACLField, p))
+					hasACL = true
+				}
+			}
+			continue
+		}
 		doc.AddField(bluge.NewKeywordField(k, v).StoreValue())
+	}
+	if !hasACL {
+		doc.AddField(bluge.NewKeywordField(ACLField, ACLPublic))
 	}
 	doc.AddField(bluge.NewCompositeFieldExcluding(fieldAll, nil))
 	return doc
@@ -106,10 +122,28 @@ func (b *BlugeStore) ApplyBatch(deleteIDs []uint32, docs []batchDoc) error {
 
 // filterQuery builds a conjunction of exact-match metadata filters. Filter
 // clauses carry zero boost so they constrain without affecting BM25 scores.
+// For the reserved _acl field, comma-separated principals are combined as an
+// OR (any matching principal grants access).
 func filterQuery(filters map[string]string) (*bluge.BooleanQuery, bool) {
 	bq := bluge.NewBooleanQuery()
 	has := false
 	for k, v := range filters {
+		if k == ACLField {
+			aclQ := bluge.NewBooleanQuery()
+			added := 0
+			for _, part := range strings.Split(v, ",") {
+				if p := strings.TrimSpace(part); p != "" {
+					aclQ.AddShould(bluge.NewTermQuery(p).SetField(ACLField).SetBoost(0))
+					added++
+				}
+			}
+			if added > 0 {
+				aclQ.SetMinShould(1)
+				bq.AddMust(aclQ)
+				has = true
+			}
+			continue
+		}
 		bq.AddMust(bluge.NewTermQuery(v).SetField(k).SetBoost(0))
 		has = true
 	}
