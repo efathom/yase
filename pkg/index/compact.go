@@ -47,6 +47,7 @@ func (he *HybridEngine) Compact() error {
 		return err
 	}
 
+	var newWAL *vectorWAL
 	if he.store != nil {
 		fa, ok := newArena.(*memory.FileArena)
 		if !ok {
@@ -71,6 +72,11 @@ func (he *HybridEngine) Compact() error {
 			_ = os.RemoveAll(he.store.genDir(newGen))
 			return fmt.Errorf("persist compacted generation: %w", err)
 		}
+		newWAL, err = openVectorWAL(he.store.walPath(newGen), he.VecDim)
+		if err != nil {
+			newArena.Close()
+			return fmt.Errorf("persist compacted generation: %w", err)
+		}
 	}
 
 	// Swap under the exclusive lifecycle lock (waits for in-flight searches).
@@ -79,6 +85,7 @@ func (he *HybridEngine) Compact() error {
 	he.lifecycleMu.Lock()
 	if he.closed.Load() {
 		he.lifecycleMu.Unlock()
+		_ = newWAL.Close()
 		newArena.Close()
 		if he.store != nil {
 			_ = os.RemoveAll(he.store.genDir(newGen))
@@ -86,12 +93,14 @@ func (he *HybridEngine) Compact() error {
 		return ErrEngineClosed
 	}
 	oldArena := he.Arena
+	oldWAL := he.wal
 	oldGen := 0
 	if he.store != nil {
 		oldGen = he.store.gen
 		he.store.gen = newGen
 	}
 	he.Arena = newArena
+	he.wal = newWAL
 	he.Graph = newGraph
 	he.ifMu.Lock()
 	he.invertedFiles, he.leafCentroid, he.offsets = newIF, newLeaf, newOffsets
@@ -100,6 +109,7 @@ func (he *HybridEngine) Compact() error {
 	he.gen.Add(1)
 	he.lifecycleMu.Unlock()
 
+	_ = oldWAL.Close()
 	oldArena.Close()
 	if he.store != nil {
 		_ = os.RemoveAll(he.store.genDir(oldGen))

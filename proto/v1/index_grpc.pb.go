@@ -20,6 +20,7 @@ const _ = grpc.SupportPackageIsVersion9
 
 const (
 	IndexService_Ingest_FullMethodName          = "/yase.ingestion.v1.IndexService/Ingest"
+	IndexService_IngestBatch_FullMethodName     = "/yase.ingestion.v1.IndexService/IngestBatch"
 	IndexService_Search_FullMethodName          = "/yase.ingestion.v1.IndexService/Search"
 	IndexService_Stats_FullMethodName           = "/yase.ingestion.v1.IndexService/Stats"
 	IndexService_GetDocuments_FullMethodName    = "/yase.ingestion.v1.IndexService/GetDocuments"
@@ -35,6 +36,8 @@ const (
 type IndexServiceClient interface {
 	// Ingest adds a document to the hybrid index (Bluge + HNSW-IF).
 	Ingest(ctx context.Context, in *IngestRequest, opts ...grpc.CallOption) (*IngestResponse, error)
+	// IngestBatch atomically adds a batch of documents to a collection in one RPC.
+	IngestBatch(ctx context.Context, in *IndexIngestBatchRequest, opts ...grpc.CallOption) (*IndexIngestBatchResponse, error)
 	// Search executes a hybrid BM25 + semantic search with RRF fusion.
 	Search(ctx context.Context, in *SearchRequest, opts ...grpc.CallOption) (*SearchResponse, error)
 	// Stats returns index health information.
@@ -57,6 +60,16 @@ func (c *indexServiceClient) Ingest(ctx context.Context, in *IngestRequest, opts
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(IngestResponse)
 	err := c.cc.Invoke(ctx, IndexService_Ingest_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *indexServiceClient) IngestBatch(ctx context.Context, in *IndexIngestBatchRequest, opts ...grpc.CallOption) (*IndexIngestBatchResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(IndexIngestBatchResponse)
+	err := c.cc.Invoke(ctx, IndexService_IngestBatch_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -112,6 +125,8 @@ func (c *indexServiceClient) DeleteDocuments(ctx context.Context, in *DeleteDocu
 type IndexServiceServer interface {
 	// Ingest adds a document to the hybrid index (Bluge + HNSW-IF).
 	Ingest(context.Context, *IngestRequest) (*IngestResponse, error)
+	// IngestBatch atomically adds a batch of documents to a collection in one RPC.
+	IngestBatch(context.Context, *IndexIngestBatchRequest) (*IndexIngestBatchResponse, error)
 	// Search executes a hybrid BM25 + semantic search with RRF fusion.
 	Search(context.Context, *SearchRequest) (*SearchResponse, error)
 	// Stats returns index health information.
@@ -132,6 +147,9 @@ type UnimplementedIndexServiceServer struct{}
 
 func (UnimplementedIndexServiceServer) Ingest(context.Context, *IngestRequest) (*IngestResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method Ingest not implemented")
+}
+func (UnimplementedIndexServiceServer) IngestBatch(context.Context, *IndexIngestBatchRequest) (*IndexIngestBatchResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method IngestBatch not implemented")
 }
 func (UnimplementedIndexServiceServer) Search(context.Context, *SearchRequest) (*SearchResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method Search not implemented")
@@ -180,6 +198,24 @@ func _IndexService_Ingest_Handler(srv interface{}, ctx context.Context, dec func
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(IndexServiceServer).Ingest(ctx, req.(*IngestRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _IndexService_IngestBatch_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(IndexIngestBatchRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(IndexServiceServer).IngestBatch(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: IndexService_IngestBatch_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(IndexServiceServer).IngestBatch(ctx, req.(*IndexIngestBatchRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -266,6 +302,10 @@ var IndexService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "Ingest",
 			Handler:    _IndexService_Ingest_Handler,
+		},
+		{
+			MethodName: "IngestBatch",
+			Handler:    _IndexService_IngestBatch_Handler,
 		},
 		{
 			MethodName: "Search",

@@ -311,6 +311,20 @@ if [ "$SKIP_DISTRIBUTED" != "1" ]; then
     tail -10 "$LOG_DIR/collection-integ.log" | sed 's/^/    /'
   fi
   echo ""
+
+  echo "--- 1.23 External embeddings (HTTP batch ingest, gRPC IngestBatch, WAL crash recovery, query_vectors) ---"
+  if go test -v -count=1 -run "TestVectorWAL|TestExternalEmbeddings|TestIngestHTTP|TestIndexServiceExternal|TestIndexServiceIngestBatch" \
+      "$SCRIPT_DIR/pkg/index/" "$SCRIPT_DIR/internal/gateway/" "$SCRIPT_DIR/internal/indexsvc/" > "$LOG_DIR/external-embeddings.log" 2>&1; then
+    EPASS=$(grep -c "^--- PASS" "$LOG_DIR/external-embeddings.log" || echo "0")
+    pass "External embeddings + Vector WAL ($EPASS tests)"
+    grep -E "^--- PASS" "$LOG_DIR/external-embeddings.log" | while read -r line; do
+      echo "    $line"
+    done
+  else
+    fail "External embeddings + Vector WAL"
+    tail -20 "$LOG_DIR/external-embeddings.log" | sed 's/^/    /'
+  fi
+  echo ""
 fi
 
 # ════════════════════════════════════════════

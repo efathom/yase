@@ -93,7 +93,9 @@ type HybridEngine struct {
 	deadBytes atomic.Uint64 // arena bytes held by deleted/replaced vectors
 	gen       atomic.Uint64 // bumped on every write; used for cache invalidation
 
-	store *engineStore // non-nil for persistent engines
+	store       *engineStore // non-nil for persistent engines
+	wal         *vectorWAL   // append-only vector WAL between checkpoints
+	walReplayed int          // WAL records replayed during OpenHybridEngine
 
 	writeMu     sync.RWMutex
 	lifecycleMu sync.RWMutex
@@ -270,6 +272,32 @@ func (he *HybridEngine) GetDocumentsByIDs(ctx context.Context, ids []uint32) (ma
 // non-empty) with docs. The text-index side is a single Bluge batch, so a
 // reader sees either the old version or the new one, never a mix.
 func (he *HybridEngine) IngestBatch(ctx context.Context, replace map[string]string, docs []Document) error {
+	return he.ingestBatch(ctx, replace, docs, false)
+}
+
+// IngestBatchSync behaves like IngestBatch and additionally fsyncs the vector
+// WAL before returning so external vectors survive abrupt power loss even
+// before the next periodic checkpoint.
+func (he *HybridEngine) IngestBatchSync(ctx context.Context, replace map[string]string, docs []Document) error {
+	return he.ingestBatch(ctx, replace, docs, true)
+}
+
+// SyncWAL fsyncs the engine's vector write-ahead log (no-op for in-memory engines).
+func (he *HybridEngine) SyncWAL() error {
+	he.writeMu.Lock()
+	defer he.writeMu.Unlock()
+	if err := he.acquire(); err != nil {
+		return err
+	}
+	defer he.release()
+	return he.wal.Sync()
+}
+
+// WALReplayed returns how many vector WAL records were replayed when this
+// engine was opened.
+func (he *HybridEngine) WALReplayed() int { return he.walReplayed }
+
+func (he *HybridEngine) ingestBatch(ctx context.Context, replace map[string]string, docs []Document, syncWAL bool) error {
 	he.writeMu.Lock()
 	defer he.writeMu.Unlock()
 	if err := he.acquire(); err != nil {
@@ -337,6 +365,22 @@ func (he *HybridEngine) IngestBatch(ctx context.Context, replace map[string]stri
 			deletes = append(deletes, id)
 		}
 	}
+	// 1b. Write-ahead log vectors before committing Bluge so a crash after
+	// Bluge commits never loses externally supplied vectors. If a crash happens
+	// before Bluge commits, startup Reconcile drops the orphaned vector cleanly.
+	if he.wal != nil {
+		if err := he.wal.AppendUpsert(deletes, prepared); err != nil {
+			he.deadBytes.Add(uint64(len(prepared)) * vecBytes)
+			return fmt.Errorf("vector wal: %w", err)
+		}
+		if syncWAL {
+			if err := he.wal.Sync(); err != nil {
+				he.deadBytes.Add(uint64(len(prepared)) * vecBytes)
+				return fmt.Errorf("vector wal sync: %w", err)
+			}
+		}
+	}
+
 	if err := he.BlugeStore.ApplyBatch(deletes, bdocs); err != nil {
 		he.deadBytes.Add(uint64(len(prepared)) * vecBytes)
 		return fmt.Errorf("bluge batch: %w", err)
@@ -496,10 +540,15 @@ func (he *HybridEngine) Delete(ctx context.Context, docIDs []uint32, filters map
 	return he.deleteLocked(ids)
 }
 
-// deleteLocked removes ids. Callers hold lifecycleMu and writeMu for read.
+// deleteLocked removes ids. Callers hold lifecycleMu and writeMu.
 func (he *HybridEngine) deleteLocked(ids []uint32) (int, error) {
 	if len(ids) == 0 {
 		return 0, nil
+	}
+	if he.wal != nil {
+		if err := he.wal.AppendDelete(ids); err != nil {
+			return 0, fmt.Errorf("vector wal delete: %w", err)
+		}
 	}
 	if err := he.BlugeStore.ApplyBatch(ids, nil); err != nil {
 		return 0, fmt.Errorf("bluge delete: %w", err)
@@ -546,7 +595,9 @@ func (he *HybridEngine) Close() error {
 	if he.closed.Swap(true) {
 		return nil
 	}
+	walErr := he.wal.Close()
+	he.wal = nil
 	blugeErr := he.BlugeStore.Close()
 	arenaErr := he.Arena.Close()
-	return errors.Join(snapErr, blugeErr, arenaErr)
+	return errors.Join(snapErr, walErr, blugeErr, arenaErr)
 }

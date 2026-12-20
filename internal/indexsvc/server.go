@@ -179,10 +179,146 @@ func (s *Server) Ingest(ctx context.Context, req *ingestionv1.IngestRequest) (*i
 		Vector:   vec,
 		Metadata: meta,
 	}
-	if err := eng.Ingest(ctx, doc); err != nil {
-		return nil, toStatus(err)
+	var ingestErr error
+	if req.Sync {
+		ingestErr = eng.IngestBatchSync(ctx, nil, []index.Document{doc})
+	} else {
+		ingestErr = eng.Ingest(ctx, doc)
+	}
+	if ingestErr != nil {
+		return nil, toStatus(ingestErr)
 	}
 	return &ingestionv1.IngestResponse{Ok: true, DocId: docID}, nil
+}
+
+const maxGRPCIngestBatch = 1000
+
+// IngestBatch atomically indexes a batch of documents into one collection in a
+// single RPC. Missing vectors are embedded in one EmbedBatch call for managed
+// collections and rejected with InvalidArgument for "external" collections.
+func (s *Server) IngestBatch(ctx context.Context, req *ingestionv1.IndexIngestBatchRequest) (*ingestionv1.IndexIngestBatchResponse, error) {
+	if ac := auth.FromContext(ctx); ac != nil && !ac.HasScope("ingest") {
+		return nil, status.Error(codes.PermissionDenied, "ingest scope required")
+	}
+	if len(req.Documents) == 0 {
+		return nil, status.Error(codes.InvalidArgument, "documents is required")
+	}
+	if len(req.Documents) > maxGRPCIngestBatch {
+		return nil, status.Errorf(codes.InvalidArgument, "too many documents (max %d)", maxGRPCIngestBatch)
+	}
+
+	tenant := effectiveTenant(ctx, req.CallerTenant)
+	colID := req.CollectionId
+	if colID == "" {
+		colID = collection.DefaultCollectionID
+	}
+	eng, err := s.engineFor(ctx, tenant, colID)
+	if err != nil {
+		return nil, err
+	}
+
+	// Collect any documents that need server-side embedding.
+	vecs := make([][]float32, len(req.Documents))
+	var needEmbedIdx []int
+	var needEmbedTexts []string
+	for i, item := range req.Documents {
+		if item == nil {
+			return nil, status.Error(codes.InvalidArgument, "nil document in batch")
+		}
+		if len(item.Vector) > 0 {
+			vecs[i] = item.Vector
+			continue
+		}
+		if strings.TrimSpace(item.Text) == "" {
+			return nil, status.Error(codes.InvalidArgument, "each document requires vector or text")
+		}
+		needEmbedIdx = append(needEmbedIdx, i)
+		needEmbedTexts = append(needEmbedTexts, item.Text)
+	}
+	if len(needEmbedIdx) > 0 {
+		if s.mgr == nil {
+			return nil, status.Error(codes.InvalidArgument, "vector is required")
+		}
+		emb, err := s.mgr.GetEmbedder(colID)
+		if err != nil {
+			return nil, toStatus(err)
+		}
+		if embedder.IsExternal(emb) {
+			return nil, toStatus(embedder.ErrExternalEmbedder)
+		}
+		embedded, err := emb.EmbedBatch(ctx, needEmbedTexts)
+		if err != nil {
+			return nil, status.Error(codes.Unavailable, "embed documents: "+err.Error())
+		}
+		if len(embedded) != len(needEmbedIdx) {
+			return nil, status.Error(codes.Internal, "embedder returned unexpected vector count")
+		}
+		for k, idx := range needEmbedIdx {
+			vecs[idx] = embedded[k]
+		}
+	}
+
+	// Verify tenant ownership for all explicit IDs in one lookup before mutating.
+	if tenant != "" {
+		var explicitIDs []uint32
+		for _, item := range req.Documents {
+			if !item.AssignId {
+				explicitIDs = append(explicitIDs, item.DocId)
+			}
+		}
+		if len(explicitIDs) > 0 {
+			existing, err := eng.GetDocumentsByIDs(ctx, explicitIDs)
+			if err != nil {
+				return nil, toStatus(err)
+			}
+			for _, id := range explicitIDs {
+				if d, ok := existing[id]; ok && d.Metadata[auth.TenantField] != tenant {
+					return nil, status.Error(codes.PermissionDenied, "document id belongs to another tenant")
+				}
+			}
+		}
+	}
+
+	docs := make([]index.Document, len(req.Documents))
+	docIDs := make([]uint32, len(req.Documents))
+	for i, item := range req.Documents {
+		docID := item.DocId
+		if item.AssignId {
+			docID, err = eng.NextID()
+			if err != nil {
+				return nil, toStatus(err)
+			}
+		}
+		meta := make(map[string]string, len(item.Metadata)+1)
+		for k, v := range item.Metadata {
+			meta[k] = v
+		}
+		if tenant != "" {
+			meta[auth.TenantField] = tenant
+		}
+		docs[i] = index.Document{
+			ID:       docID,
+			Text:     item.Text,
+			Vector:   vecs[i],
+			Metadata: meta,
+		}
+		docIDs[i] = docID
+	}
+
+	var ingestErr error
+	if req.Sync {
+		ingestErr = eng.IngestBatchSync(ctx, nil, docs)
+	} else {
+		ingestErr = eng.IngestBatch(ctx, nil, docs)
+	}
+	if ingestErr != nil {
+		return nil, toStatus(ingestErr)
+	}
+	return &ingestionv1.IndexIngestBatchResponse{
+		Ok:      true,
+		Indexed: int32(len(docIDs)),
+		DocIds:  docIDs,
+	}, nil
 }
 
 func protoQueryVectors(m map[string]*ingestionv1.FloatVector) map[string][]float32 {

@@ -76,7 +76,9 @@ type IngestRequest struct {
 	// the authenticated caller is itself tenant-scoped.
 	CallerTenant string `protobuf:"bytes,6,opt,name=caller_tenant,json=callerTenant,proto3" json:"caller_tenant,omitempty"`
 	// When true, the server allocates a fresh doc_id and returns it in the response.
-	AssignId      bool `protobuf:"varint,7,opt,name=assign_id,json=assignId,proto3" json:"assign_id,omitempty"`
+	AssignId bool `protobuf:"varint,7,opt,name=assign_id,json=assignId,proto3" json:"assign_id,omitempty"`
+	// When true, fsync the vector WAL before returning.
+	Sync          bool `protobuf:"varint,8,opt,name=sync,proto3" json:"sync,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -160,6 +162,13 @@ func (x *IngestRequest) GetAssignId() bool {
 	return false
 }
 
+func (x *IngestRequest) GetSync() bool {
+	if x != nil {
+		return x.Sync
+	}
+	return false
+}
+
 type IngestResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Ok            bool                   `protobuf:"varint,1,opt,name=ok,proto3" json:"ok,omitempty"`
@@ -212,6 +221,213 @@ func (x *IngestResponse) GetDocId() uint32 {
 	return 0
 }
 
+type IndexIngestItem struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	DocId         uint32                 `protobuf:"varint,1,opt,name=doc_id,json=docId,proto3" json:"doc_id,omitempty"`
+	AssignId      bool                   `protobuf:"varint,2,opt,name=assign_id,json=assignId,proto3" json:"assign_id,omitempty"`
+	Text          string                 `protobuf:"bytes,3,opt,name=text,proto3" json:"text,omitempty"`
+	Vector        []float32              `protobuf:"fixed32,4,rep,packed,name=vector,proto3" json:"vector,omitempty"`
+	Metadata      map[string]string      `protobuf:"bytes,5,rep,name=metadata,proto3" json:"metadata,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *IndexIngestItem) Reset() {
+	*x = IndexIngestItem{}
+	mi := &file_proto_v1_index_proto_msgTypes[3]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *IndexIngestItem) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*IndexIngestItem) ProtoMessage() {}
+
+func (x *IndexIngestItem) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_v1_index_proto_msgTypes[3]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use IndexIngestItem.ProtoReflect.Descriptor instead.
+func (*IndexIngestItem) Descriptor() ([]byte, []int) {
+	return file_proto_v1_index_proto_rawDescGZIP(), []int{3}
+}
+
+func (x *IndexIngestItem) GetDocId() uint32 {
+	if x != nil {
+		return x.DocId
+	}
+	return 0
+}
+
+func (x *IndexIngestItem) GetAssignId() bool {
+	if x != nil {
+		return x.AssignId
+	}
+	return false
+}
+
+func (x *IndexIngestItem) GetText() string {
+	if x != nil {
+		return x.Text
+	}
+	return ""
+}
+
+func (x *IndexIngestItem) GetVector() []float32 {
+	if x != nil {
+		return x.Vector
+	}
+	return nil
+}
+
+func (x *IndexIngestItem) GetMetadata() map[string]string {
+	if x != nil {
+		return x.Metadata
+	}
+	return nil
+}
+
+type IndexIngestBatchRequest struct {
+	state        protoimpl.MessageState `protogen:"open.v1"`
+	CollectionId string                 `protobuf:"bytes,1,opt,name=collection_id,json=collectionId,proto3" json:"collection_id,omitempty"` // target collection (empty = _default)
+	// Tenant the (unscoped, service-identity) caller acts for. Ignored when
+	// the authenticated caller is itself tenant-scoped.
+	CallerTenant string             `protobuf:"bytes,2,opt,name=caller_tenant,json=callerTenant,proto3" json:"caller_tenant,omitempty"`
+	Documents    []*IndexIngestItem `protobuf:"bytes,3,rep,name=documents,proto3" json:"documents,omitempty"`
+	// When true, fsync the vector WAL before returning.
+	Sync          bool `protobuf:"varint,4,opt,name=sync,proto3" json:"sync,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *IndexIngestBatchRequest) Reset() {
+	*x = IndexIngestBatchRequest{}
+	mi := &file_proto_v1_index_proto_msgTypes[4]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *IndexIngestBatchRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*IndexIngestBatchRequest) ProtoMessage() {}
+
+func (x *IndexIngestBatchRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_v1_index_proto_msgTypes[4]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use IndexIngestBatchRequest.ProtoReflect.Descriptor instead.
+func (*IndexIngestBatchRequest) Descriptor() ([]byte, []int) {
+	return file_proto_v1_index_proto_rawDescGZIP(), []int{4}
+}
+
+func (x *IndexIngestBatchRequest) GetCollectionId() string {
+	if x != nil {
+		return x.CollectionId
+	}
+	return ""
+}
+
+func (x *IndexIngestBatchRequest) GetCallerTenant() string {
+	if x != nil {
+		return x.CallerTenant
+	}
+	return ""
+}
+
+func (x *IndexIngestBatchRequest) GetDocuments() []*IndexIngestItem {
+	if x != nil {
+		return x.Documents
+	}
+	return nil
+}
+
+func (x *IndexIngestBatchRequest) GetSync() bool {
+	if x != nil {
+		return x.Sync
+	}
+	return false
+}
+
+type IndexIngestBatchResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Ok            bool                   `protobuf:"varint,1,opt,name=ok,proto3" json:"ok,omitempty"`
+	Indexed       int32                  `protobuf:"varint,2,opt,name=indexed,proto3" json:"indexed,omitempty"`
+	DocIds        []uint32               `protobuf:"varint,3,rep,packed,name=doc_ids,json=docIds,proto3" json:"doc_ids,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *IndexIngestBatchResponse) Reset() {
+	*x = IndexIngestBatchResponse{}
+	mi := &file_proto_v1_index_proto_msgTypes[5]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *IndexIngestBatchResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*IndexIngestBatchResponse) ProtoMessage() {}
+
+func (x *IndexIngestBatchResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_v1_index_proto_msgTypes[5]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use IndexIngestBatchResponse.ProtoReflect.Descriptor instead.
+func (*IndexIngestBatchResponse) Descriptor() ([]byte, []int) {
+	return file_proto_v1_index_proto_rawDescGZIP(), []int{5}
+}
+
+func (x *IndexIngestBatchResponse) GetOk() bool {
+	if x != nil {
+		return x.Ok
+	}
+	return false
+}
+
+func (x *IndexIngestBatchResponse) GetIndexed() int32 {
+	if x != nil {
+		return x.Indexed
+	}
+	return 0
+}
+
+func (x *IndexIngestBatchResponse) GetDocIds() []uint32 {
+	if x != nil {
+		return x.DocIds
+	}
+	return nil
+}
+
 type SearchRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	Query string                 `protobuf:"bytes,1,opt,name=query,proto3" json:"query,omitempty"`
@@ -237,7 +453,7 @@ type SearchRequest struct {
 
 func (x *SearchRequest) Reset() {
 	*x = SearchRequest{}
-	mi := &file_proto_v1_index_proto_msgTypes[3]
+	mi := &file_proto_v1_index_proto_msgTypes[6]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -249,7 +465,7 @@ func (x *SearchRequest) String() string {
 func (*SearchRequest) ProtoMessage() {}
 
 func (x *SearchRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_v1_index_proto_msgTypes[3]
+	mi := &file_proto_v1_index_proto_msgTypes[6]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -262,7 +478,7 @@ func (x *SearchRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SearchRequest.ProtoReflect.Descriptor instead.
 func (*SearchRequest) Descriptor() ([]byte, []int) {
-	return file_proto_v1_index_proto_rawDescGZIP(), []int{3}
+	return file_proto_v1_index_proto_rawDescGZIP(), []int{6}
 }
 
 func (x *SearchRequest) GetQuery() string {
@@ -341,7 +557,7 @@ type ScoredResult struct {
 
 func (x *ScoredResult) Reset() {
 	*x = ScoredResult{}
-	mi := &file_proto_v1_index_proto_msgTypes[4]
+	mi := &file_proto_v1_index_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -353,7 +569,7 @@ func (x *ScoredResult) String() string {
 func (*ScoredResult) ProtoMessage() {}
 
 func (x *ScoredResult) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_v1_index_proto_msgTypes[4]
+	mi := &file_proto_v1_index_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -366,7 +582,7 @@ func (x *ScoredResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ScoredResult.ProtoReflect.Descriptor instead.
 func (*ScoredResult) Descriptor() ([]byte, []int) {
-	return file_proto_v1_index_proto_rawDescGZIP(), []int{4}
+	return file_proto_v1_index_proto_rawDescGZIP(), []int{7}
 }
 
 func (x *ScoredResult) GetId() uint32 {
@@ -413,7 +629,7 @@ type SearchResponse struct {
 
 func (x *SearchResponse) Reset() {
 	*x = SearchResponse{}
-	mi := &file_proto_v1_index_proto_msgTypes[5]
+	mi := &file_proto_v1_index_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -425,7 +641,7 @@ func (x *SearchResponse) String() string {
 func (*SearchResponse) ProtoMessage() {}
 
 func (x *SearchResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_v1_index_proto_msgTypes[5]
+	mi := &file_proto_v1_index_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -438,7 +654,7 @@ func (x *SearchResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SearchResponse.ProtoReflect.Descriptor instead.
 func (*SearchResponse) Descriptor() ([]byte, []int) {
-	return file_proto_v1_index_proto_rawDescGZIP(), []int{5}
+	return file_proto_v1_index_proto_rawDescGZIP(), []int{8}
 }
 
 func (x *SearchResponse) GetResults() []*ScoredResult {
@@ -457,7 +673,7 @@ type StatsRequest struct {
 
 func (x *StatsRequest) Reset() {
 	*x = StatsRequest{}
-	mi := &file_proto_v1_index_proto_msgTypes[6]
+	mi := &file_proto_v1_index_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -469,7 +685,7 @@ func (x *StatsRequest) String() string {
 func (*StatsRequest) ProtoMessage() {}
 
 func (x *StatsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_v1_index_proto_msgTypes[6]
+	mi := &file_proto_v1_index_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -482,7 +698,7 @@ func (x *StatsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StatsRequest.ProtoReflect.Descriptor instead.
 func (*StatsRequest) Descriptor() ([]byte, []int) {
-	return file_proto_v1_index_proto_rawDescGZIP(), []int{6}
+	return file_proto_v1_index_proto_rawDescGZIP(), []int{9}
 }
 
 func (x *StatsRequest) GetCollectionId() string {
@@ -506,7 +722,7 @@ type StatsResponse struct {
 
 func (x *StatsResponse) Reset() {
 	*x = StatsResponse{}
-	mi := &file_proto_v1_index_proto_msgTypes[7]
+	mi := &file_proto_v1_index_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -518,7 +734,7 @@ func (x *StatsResponse) String() string {
 func (*StatsResponse) ProtoMessage() {}
 
 func (x *StatsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_v1_index_proto_msgTypes[7]
+	mi := &file_proto_v1_index_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -531,7 +747,7 @@ func (x *StatsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StatsResponse.ProtoReflect.Descriptor instead.
 func (*StatsResponse) Descriptor() ([]byte, []int) {
-	return file_proto_v1_index_proto_rawDescGZIP(), []int{7}
+	return file_proto_v1_index_proto_rawDescGZIP(), []int{10}
 }
 
 func (x *StatsResponse) GetHnswNodes() int64 {
@@ -587,7 +803,7 @@ type Document struct {
 
 func (x *Document) Reset() {
 	*x = Document{}
-	mi := &file_proto_v1_index_proto_msgTypes[8]
+	mi := &file_proto_v1_index_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -599,7 +815,7 @@ func (x *Document) String() string {
 func (*Document) ProtoMessage() {}
 
 func (x *Document) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_v1_index_proto_msgTypes[8]
+	mi := &file_proto_v1_index_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -612,7 +828,7 @@ func (x *Document) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Document.ProtoReflect.Descriptor instead.
 func (*Document) Descriptor() ([]byte, []int) {
-	return file_proto_v1_index_proto_rawDescGZIP(), []int{8}
+	return file_proto_v1_index_proto_rawDescGZIP(), []int{11}
 }
 
 func (x *Document) GetId() uint32 {
@@ -647,7 +863,7 @@ type GetDocumentsRequest struct {
 
 func (x *GetDocumentsRequest) Reset() {
 	*x = GetDocumentsRequest{}
-	mi := &file_proto_v1_index_proto_msgTypes[9]
+	mi := &file_proto_v1_index_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -659,7 +875,7 @@ func (x *GetDocumentsRequest) String() string {
 func (*GetDocumentsRequest) ProtoMessage() {}
 
 func (x *GetDocumentsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_v1_index_proto_msgTypes[9]
+	mi := &file_proto_v1_index_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -672,7 +888,7 @@ func (x *GetDocumentsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetDocumentsRequest.ProtoReflect.Descriptor instead.
 func (*GetDocumentsRequest) Descriptor() ([]byte, []int) {
-	return file_proto_v1_index_proto_rawDescGZIP(), []int{9}
+	return file_proto_v1_index_proto_rawDescGZIP(), []int{12}
 }
 
 func (x *GetDocumentsRequest) GetCollectionId() string {
@@ -705,7 +921,7 @@ type GetDocumentsResponse struct {
 
 func (x *GetDocumentsResponse) Reset() {
 	*x = GetDocumentsResponse{}
-	mi := &file_proto_v1_index_proto_msgTypes[10]
+	mi := &file_proto_v1_index_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -717,7 +933,7 @@ func (x *GetDocumentsResponse) String() string {
 func (*GetDocumentsResponse) ProtoMessage() {}
 
 func (x *GetDocumentsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_v1_index_proto_msgTypes[10]
+	mi := &file_proto_v1_index_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -730,7 +946,7 @@ func (x *GetDocumentsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetDocumentsResponse.ProtoReflect.Descriptor instead.
 func (*GetDocumentsResponse) Descriptor() ([]byte, []int) {
-	return file_proto_v1_index_proto_rawDescGZIP(), []int{10}
+	return file_proto_v1_index_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *GetDocumentsResponse) GetDocuments() []*Document {
@@ -752,7 +968,7 @@ type DeleteDocumentsRequest struct {
 
 func (x *DeleteDocumentsRequest) Reset() {
 	*x = DeleteDocumentsRequest{}
-	mi := &file_proto_v1_index_proto_msgTypes[11]
+	mi := &file_proto_v1_index_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -764,7 +980,7 @@ func (x *DeleteDocumentsRequest) String() string {
 func (*DeleteDocumentsRequest) ProtoMessage() {}
 
 func (x *DeleteDocumentsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_v1_index_proto_msgTypes[11]
+	mi := &file_proto_v1_index_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -777,7 +993,7 @@ func (x *DeleteDocumentsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteDocumentsRequest.ProtoReflect.Descriptor instead.
 func (*DeleteDocumentsRequest) Descriptor() ([]byte, []int) {
-	return file_proto_v1_index_proto_rawDescGZIP(), []int{11}
+	return file_proto_v1_index_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *DeleteDocumentsRequest) GetCollectionId() string {
@@ -817,7 +1033,7 @@ type DeleteDocumentsResponse struct {
 
 func (x *DeleteDocumentsResponse) Reset() {
 	*x = DeleteDocumentsResponse{}
-	mi := &file_proto_v1_index_proto_msgTypes[12]
+	mi := &file_proto_v1_index_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -829,7 +1045,7 @@ func (x *DeleteDocumentsResponse) String() string {
 func (*DeleteDocumentsResponse) ProtoMessage() {}
 
 func (x *DeleteDocumentsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_v1_index_proto_msgTypes[12]
+	mi := &file_proto_v1_index_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -842,7 +1058,7 @@ func (x *DeleteDocumentsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteDocumentsResponse.ProtoReflect.Descriptor instead.
 func (*DeleteDocumentsResponse) Descriptor() ([]byte, []int) {
-	return file_proto_v1_index_proto_rawDescGZIP(), []int{12}
+	return file_proto_v1_index_proto_rawDescGZIP(), []int{15}
 }
 
 func (x *DeleteDocumentsResponse) GetDeleted() int64 {
@@ -866,7 +1082,7 @@ type ShardSearchRequest struct {
 
 func (x *ShardSearchRequest) Reset() {
 	*x = ShardSearchRequest{}
-	mi := &file_proto_v1_index_proto_msgTypes[13]
+	mi := &file_proto_v1_index_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -878,7 +1094,7 @@ func (x *ShardSearchRequest) String() string {
 func (*ShardSearchRequest) ProtoMessage() {}
 
 func (x *ShardSearchRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_v1_index_proto_msgTypes[13]
+	mi := &file_proto_v1_index_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -891,7 +1107,7 @@ func (x *ShardSearchRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ShardSearchRequest.ProtoReflect.Descriptor instead.
 func (*ShardSearchRequest) Descriptor() ([]byte, []int) {
-	return file_proto_v1_index_proto_rawDescGZIP(), []int{13}
+	return file_proto_v1_index_proto_rawDescGZIP(), []int{16}
 }
 
 func (x *ShardSearchRequest) GetShardId() uint32 {
@@ -946,7 +1162,7 @@ type ShardSearchResponse struct {
 
 func (x *ShardSearchResponse) Reset() {
 	*x = ShardSearchResponse{}
-	mi := &file_proto_v1_index_proto_msgTypes[14]
+	mi := &file_proto_v1_index_proto_msgTypes[17]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -958,7 +1174,7 @@ func (x *ShardSearchResponse) String() string {
 func (*ShardSearchResponse) ProtoMessage() {}
 
 func (x *ShardSearchResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_v1_index_proto_msgTypes[14]
+	mi := &file_proto_v1_index_proto_msgTypes[17]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -971,7 +1187,7 @@ func (x *ShardSearchResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ShardSearchResponse.ProtoReflect.Descriptor instead.
 func (*ShardSearchResponse) Descriptor() ([]byte, []int) {
-	return file_proto_v1_index_proto_rawDescGZIP(), []int{14}
+	return file_proto_v1_index_proto_rawDescGZIP(), []int{17}
 }
 
 func (x *ShardSearchResponse) GetResults() []*ScoredResult {
@@ -994,7 +1210,7 @@ const file_proto_v1_index_proto_rawDesc = "" +
 	"\n" +
 	"\x14proto/v1/index.proto\x12\x11yase.ingestion.v1\"%\n" +
 	"\vFloatVector\x12\x16\n" +
-	"\x06values\x18\x01 \x03(\x02R\x06values\"\xc2\x02\n" +
+	"\x06values\x18\x01 \x03(\x02R\x06values\"\xd6\x02\n" +
 	"\rIngestRequest\x12\x15\n" +
 	"\x06doc_id\x18\x01 \x01(\rR\x05docId\x12\x12\n" +
 	"\x04text\x18\x02 \x01(\tR\x04text\x12\x16\n" +
@@ -1002,13 +1218,32 @@ const file_proto_v1_index_proto_rawDesc = "" +
 	"\bmetadata\x18\x04 \x03(\v2..yase.ingestion.v1.IngestRequest.MetadataEntryR\bmetadata\x12#\n" +
 	"\rcollection_id\x18\x05 \x01(\tR\fcollectionId\x12#\n" +
 	"\rcaller_tenant\x18\x06 \x01(\tR\fcallerTenant\x12\x1b\n" +
-	"\tassign_id\x18\a \x01(\bR\bassignId\x1a;\n" +
+	"\tassign_id\x18\a \x01(\bR\bassignId\x12\x12\n" +
+	"\x04sync\x18\b \x01(\bR\x04sync\x1a;\n" +
 	"\rMetadataEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"7\n" +
 	"\x0eIngestResponse\x12\x0e\n" +
 	"\x02ok\x18\x01 \x01(\bR\x02ok\x12\x15\n" +
-	"\x06doc_id\x18\x02 \x01(\rR\x05docId\"\xb8\x04\n" +
+	"\x06doc_id\x18\x02 \x01(\rR\x05docId\"\xfc\x01\n" +
+	"\x0fIndexIngestItem\x12\x15\n" +
+	"\x06doc_id\x18\x01 \x01(\rR\x05docId\x12\x1b\n" +
+	"\tassign_id\x18\x02 \x01(\bR\bassignId\x12\x12\n" +
+	"\x04text\x18\x03 \x01(\tR\x04text\x12\x16\n" +
+	"\x06vector\x18\x04 \x03(\x02R\x06vector\x12L\n" +
+	"\bmetadata\x18\x05 \x03(\v20.yase.ingestion.v1.IndexIngestItem.MetadataEntryR\bmetadata\x1a;\n" +
+	"\rMetadataEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xb9\x01\n" +
+	"\x17IndexIngestBatchRequest\x12#\n" +
+	"\rcollection_id\x18\x01 \x01(\tR\fcollectionId\x12#\n" +
+	"\rcaller_tenant\x18\x02 \x01(\tR\fcallerTenant\x12@\n" +
+	"\tdocuments\x18\x03 \x03(\v2\".yase.ingestion.v1.IndexIngestItemR\tdocuments\x12\x12\n" +
+	"\x04sync\x18\x04 \x01(\bR\x04sync\"]\n" +
+	"\x18IndexIngestBatchResponse\x12\x0e\n" +
+	"\x02ok\x18\x01 \x01(\bR\x02ok\x12\x18\n" +
+	"\aindexed\x18\x02 \x01(\x05R\aindexed\x12\x17\n" +
+	"\adoc_ids\x18\x03 \x03(\rR\x06docIds\"\xb8\x04\n" +
 	"\rSearchRequest\x12\x14\n" +
 	"\x05query\x18\x01 \x01(\tR\x05query\x12!\n" +
 	"\fquery_vector\x18\x02 \x03(\x02R\vqueryVector\x12G\n" +
@@ -1082,9 +1317,10 @@ const file_proto_v1_index_proto_rawDesc = "" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"k\n" +
 	"\x13ShardSearchResponse\x129\n" +
 	"\aresults\x18\x01 \x03(\v2\x1f.yase.ingestion.v1.ScoredResultR\aresults\x12\x19\n" +
-	"\bshard_id\x18\x02 \x01(\rR\ashardId2\xc3\x03\n" +
+	"\bshard_id\x18\x02 \x01(\rR\ashardId2\xab\x04\n" +
 	"\fIndexService\x12M\n" +
-	"\x06Ingest\x12 .yase.ingestion.v1.IngestRequest\x1a!.yase.ingestion.v1.IngestResponse\x12M\n" +
+	"\x06Ingest\x12 .yase.ingestion.v1.IngestRequest\x1a!.yase.ingestion.v1.IngestResponse\x12f\n" +
+	"\vIngestBatch\x12*.yase.ingestion.v1.IndexIngestBatchRequest\x1a+.yase.ingestion.v1.IndexIngestBatchResponse\x12M\n" +
 	"\x06Search\x12 .yase.ingestion.v1.SearchRequest\x1a!.yase.ingestion.v1.SearchResponse\x12J\n" +
 	"\x05Stats\x12\x1f.yase.ingestion.v1.StatsRequest\x1a .yase.ingestion.v1.StatsResponse\x12_\n" +
 	"\fGetDocuments\x12&.yase.ingestion.v1.GetDocumentsRequest\x1a'.yase.ingestion.v1.GetDocumentsResponse\x12h\n" +
@@ -1104,58 +1340,66 @@ func file_proto_v1_index_proto_rawDescGZIP() []byte {
 	return file_proto_v1_index_proto_rawDescData
 }
 
-var file_proto_v1_index_proto_msgTypes = make([]protoimpl.MessageInfo, 21)
+var file_proto_v1_index_proto_msgTypes = make([]protoimpl.MessageInfo, 25)
 var file_proto_v1_index_proto_goTypes = []any{
-	(*FloatVector)(nil),             // 0: yase.ingestion.v1.FloatVector
-	(*IngestRequest)(nil),           // 1: yase.ingestion.v1.IngestRequest
-	(*IngestResponse)(nil),          // 2: yase.ingestion.v1.IngestResponse
-	(*SearchRequest)(nil),           // 3: yase.ingestion.v1.SearchRequest
-	(*ScoredResult)(nil),            // 4: yase.ingestion.v1.ScoredResult
-	(*SearchResponse)(nil),          // 5: yase.ingestion.v1.SearchResponse
-	(*StatsRequest)(nil),            // 6: yase.ingestion.v1.StatsRequest
-	(*StatsResponse)(nil),           // 7: yase.ingestion.v1.StatsResponse
-	(*Document)(nil),                // 8: yase.ingestion.v1.Document
-	(*GetDocumentsRequest)(nil),     // 9: yase.ingestion.v1.GetDocumentsRequest
-	(*GetDocumentsResponse)(nil),    // 10: yase.ingestion.v1.GetDocumentsResponse
-	(*DeleteDocumentsRequest)(nil),  // 11: yase.ingestion.v1.DeleteDocumentsRequest
-	(*DeleteDocumentsResponse)(nil), // 12: yase.ingestion.v1.DeleteDocumentsResponse
-	(*ShardSearchRequest)(nil),      // 13: yase.ingestion.v1.ShardSearchRequest
-	(*ShardSearchResponse)(nil),     // 14: yase.ingestion.v1.ShardSearchResponse
-	nil,                             // 15: yase.ingestion.v1.IngestRequest.MetadataEntry
-	nil,                             // 16: yase.ingestion.v1.SearchRequest.FiltersEntry
-	nil,                             // 17: yase.ingestion.v1.SearchRequest.QueryVectorsEntry
-	nil,                             // 18: yase.ingestion.v1.Document.MetadataEntry
-	nil,                             // 19: yase.ingestion.v1.DeleteDocumentsRequest.FiltersEntry
-	nil,                             // 20: yase.ingestion.v1.ShardSearchRequest.FiltersEntry
+	(*FloatVector)(nil),              // 0: yase.ingestion.v1.FloatVector
+	(*IngestRequest)(nil),            // 1: yase.ingestion.v1.IngestRequest
+	(*IngestResponse)(nil),           // 2: yase.ingestion.v1.IngestResponse
+	(*IndexIngestItem)(nil),          // 3: yase.ingestion.v1.IndexIngestItem
+	(*IndexIngestBatchRequest)(nil),  // 4: yase.ingestion.v1.IndexIngestBatchRequest
+	(*IndexIngestBatchResponse)(nil), // 5: yase.ingestion.v1.IndexIngestBatchResponse
+	(*SearchRequest)(nil),            // 6: yase.ingestion.v1.SearchRequest
+	(*ScoredResult)(nil),             // 7: yase.ingestion.v1.ScoredResult
+	(*SearchResponse)(nil),           // 8: yase.ingestion.v1.SearchResponse
+	(*StatsRequest)(nil),             // 9: yase.ingestion.v1.StatsRequest
+	(*StatsResponse)(nil),            // 10: yase.ingestion.v1.StatsResponse
+	(*Document)(nil),                 // 11: yase.ingestion.v1.Document
+	(*GetDocumentsRequest)(nil),      // 12: yase.ingestion.v1.GetDocumentsRequest
+	(*GetDocumentsResponse)(nil),     // 13: yase.ingestion.v1.GetDocumentsResponse
+	(*DeleteDocumentsRequest)(nil),   // 14: yase.ingestion.v1.DeleteDocumentsRequest
+	(*DeleteDocumentsResponse)(nil),  // 15: yase.ingestion.v1.DeleteDocumentsResponse
+	(*ShardSearchRequest)(nil),       // 16: yase.ingestion.v1.ShardSearchRequest
+	(*ShardSearchResponse)(nil),      // 17: yase.ingestion.v1.ShardSearchResponse
+	nil,                              // 18: yase.ingestion.v1.IngestRequest.MetadataEntry
+	nil,                              // 19: yase.ingestion.v1.IndexIngestItem.MetadataEntry
+	nil,                              // 20: yase.ingestion.v1.SearchRequest.FiltersEntry
+	nil,                              // 21: yase.ingestion.v1.SearchRequest.QueryVectorsEntry
+	nil,                              // 22: yase.ingestion.v1.Document.MetadataEntry
+	nil,                              // 23: yase.ingestion.v1.DeleteDocumentsRequest.FiltersEntry
+	nil,                              // 24: yase.ingestion.v1.ShardSearchRequest.FiltersEntry
 }
 var file_proto_v1_index_proto_depIdxs = []int32{
-	15, // 0: yase.ingestion.v1.IngestRequest.metadata:type_name -> yase.ingestion.v1.IngestRequest.MetadataEntry
-	16, // 1: yase.ingestion.v1.SearchRequest.filters:type_name -> yase.ingestion.v1.SearchRequest.FiltersEntry
-	17, // 2: yase.ingestion.v1.SearchRequest.query_vectors:type_name -> yase.ingestion.v1.SearchRequest.QueryVectorsEntry
-	4,  // 3: yase.ingestion.v1.SearchResponse.results:type_name -> yase.ingestion.v1.ScoredResult
-	18, // 4: yase.ingestion.v1.Document.metadata:type_name -> yase.ingestion.v1.Document.MetadataEntry
-	8,  // 5: yase.ingestion.v1.GetDocumentsResponse.documents:type_name -> yase.ingestion.v1.Document
-	19, // 6: yase.ingestion.v1.DeleteDocumentsRequest.filters:type_name -> yase.ingestion.v1.DeleteDocumentsRequest.FiltersEntry
-	20, // 7: yase.ingestion.v1.ShardSearchRequest.filters:type_name -> yase.ingestion.v1.ShardSearchRequest.FiltersEntry
-	4,  // 8: yase.ingestion.v1.ShardSearchResponse.results:type_name -> yase.ingestion.v1.ScoredResult
-	0,  // 9: yase.ingestion.v1.SearchRequest.QueryVectorsEntry.value:type_name -> yase.ingestion.v1.FloatVector
-	1,  // 10: yase.ingestion.v1.IndexService.Ingest:input_type -> yase.ingestion.v1.IngestRequest
-	3,  // 11: yase.ingestion.v1.IndexService.Search:input_type -> yase.ingestion.v1.SearchRequest
-	6,  // 12: yase.ingestion.v1.IndexService.Stats:input_type -> yase.ingestion.v1.StatsRequest
-	9,  // 13: yase.ingestion.v1.IndexService.GetDocuments:input_type -> yase.ingestion.v1.GetDocumentsRequest
-	11, // 14: yase.ingestion.v1.IndexService.DeleteDocuments:input_type -> yase.ingestion.v1.DeleteDocumentsRequest
-	13, // 15: yase.ingestion.v1.ShardSearchService.SearchShard:input_type -> yase.ingestion.v1.ShardSearchRequest
-	2,  // 16: yase.ingestion.v1.IndexService.Ingest:output_type -> yase.ingestion.v1.IngestResponse
-	5,  // 17: yase.ingestion.v1.IndexService.Search:output_type -> yase.ingestion.v1.SearchResponse
-	7,  // 18: yase.ingestion.v1.IndexService.Stats:output_type -> yase.ingestion.v1.StatsResponse
-	10, // 19: yase.ingestion.v1.IndexService.GetDocuments:output_type -> yase.ingestion.v1.GetDocumentsResponse
-	12, // 20: yase.ingestion.v1.IndexService.DeleteDocuments:output_type -> yase.ingestion.v1.DeleteDocumentsResponse
-	14, // 21: yase.ingestion.v1.ShardSearchService.SearchShard:output_type -> yase.ingestion.v1.ShardSearchResponse
-	16, // [16:22] is the sub-list for method output_type
-	10, // [10:16] is the sub-list for method input_type
-	10, // [10:10] is the sub-list for extension type_name
-	10, // [10:10] is the sub-list for extension extendee
-	0,  // [0:10] is the sub-list for field type_name
+	18, // 0: yase.ingestion.v1.IngestRequest.metadata:type_name -> yase.ingestion.v1.IngestRequest.MetadataEntry
+	19, // 1: yase.ingestion.v1.IndexIngestItem.metadata:type_name -> yase.ingestion.v1.IndexIngestItem.MetadataEntry
+	3,  // 2: yase.ingestion.v1.IndexIngestBatchRequest.documents:type_name -> yase.ingestion.v1.IndexIngestItem
+	20, // 3: yase.ingestion.v1.SearchRequest.filters:type_name -> yase.ingestion.v1.SearchRequest.FiltersEntry
+	21, // 4: yase.ingestion.v1.SearchRequest.query_vectors:type_name -> yase.ingestion.v1.SearchRequest.QueryVectorsEntry
+	7,  // 5: yase.ingestion.v1.SearchResponse.results:type_name -> yase.ingestion.v1.ScoredResult
+	22, // 6: yase.ingestion.v1.Document.metadata:type_name -> yase.ingestion.v1.Document.MetadataEntry
+	11, // 7: yase.ingestion.v1.GetDocumentsResponse.documents:type_name -> yase.ingestion.v1.Document
+	23, // 8: yase.ingestion.v1.DeleteDocumentsRequest.filters:type_name -> yase.ingestion.v1.DeleteDocumentsRequest.FiltersEntry
+	24, // 9: yase.ingestion.v1.ShardSearchRequest.filters:type_name -> yase.ingestion.v1.ShardSearchRequest.FiltersEntry
+	7,  // 10: yase.ingestion.v1.ShardSearchResponse.results:type_name -> yase.ingestion.v1.ScoredResult
+	0,  // 11: yase.ingestion.v1.SearchRequest.QueryVectorsEntry.value:type_name -> yase.ingestion.v1.FloatVector
+	1,  // 12: yase.ingestion.v1.IndexService.Ingest:input_type -> yase.ingestion.v1.IngestRequest
+	4,  // 13: yase.ingestion.v1.IndexService.IngestBatch:input_type -> yase.ingestion.v1.IndexIngestBatchRequest
+	6,  // 14: yase.ingestion.v1.IndexService.Search:input_type -> yase.ingestion.v1.SearchRequest
+	9,  // 15: yase.ingestion.v1.IndexService.Stats:input_type -> yase.ingestion.v1.StatsRequest
+	12, // 16: yase.ingestion.v1.IndexService.GetDocuments:input_type -> yase.ingestion.v1.GetDocumentsRequest
+	14, // 17: yase.ingestion.v1.IndexService.DeleteDocuments:input_type -> yase.ingestion.v1.DeleteDocumentsRequest
+	16, // 18: yase.ingestion.v1.ShardSearchService.SearchShard:input_type -> yase.ingestion.v1.ShardSearchRequest
+	2,  // 19: yase.ingestion.v1.IndexService.Ingest:output_type -> yase.ingestion.v1.IngestResponse
+	5,  // 20: yase.ingestion.v1.IndexService.IngestBatch:output_type -> yase.ingestion.v1.IndexIngestBatchResponse
+	8,  // 21: yase.ingestion.v1.IndexService.Search:output_type -> yase.ingestion.v1.SearchResponse
+	10, // 22: yase.ingestion.v1.IndexService.Stats:output_type -> yase.ingestion.v1.StatsResponse
+	13, // 23: yase.ingestion.v1.IndexService.GetDocuments:output_type -> yase.ingestion.v1.GetDocumentsResponse
+	15, // 24: yase.ingestion.v1.IndexService.DeleteDocuments:output_type -> yase.ingestion.v1.DeleteDocumentsResponse
+	17, // 25: yase.ingestion.v1.ShardSearchService.SearchShard:output_type -> yase.ingestion.v1.ShardSearchResponse
+	19, // [19:26] is the sub-list for method output_type
+	12, // [12:19] is the sub-list for method input_type
+	12, // [12:12] is the sub-list for extension type_name
+	12, // [12:12] is the sub-list for extension extendee
+	0,  // [0:12] is the sub-list for field type_name
 }
 
 func init() { file_proto_v1_index_proto_init() }
@@ -1169,7 +1413,7 @@ func file_proto_v1_index_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_proto_v1_index_proto_rawDesc), len(file_proto_v1_index_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   21,
+			NumMessages:   25,
 			NumExtensions: 0,
 			NumServices:   2,
 		},

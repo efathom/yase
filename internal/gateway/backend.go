@@ -77,6 +77,7 @@ type IngestDocument struct {
 // DocumentIngester writes documents to a collection (locally or over gRPC).
 type DocumentIngester interface {
 	IngestDocument(ctx context.Context, callerTenant, collectionID string, doc IngestDocument) (uint32, error)
+	IngestDocuments(ctx context.Context, callerTenant, collectionID string, docs []IngestDocument, sync bool) ([]uint32, error)
 }
 
 // LocalDocumentIngester ingests directly into in-process collections managed by Manager.
@@ -86,97 +87,163 @@ type LocalDocumentIngester struct {
 
 // IngestDocument implements DocumentIngester.
 func (l *LocalDocumentIngester) IngestDocument(ctx context.Context, callerTenant, collectionID string, doc IngestDocument) (uint32, error) {
+	ids, err := l.IngestDocuments(ctx, callerTenant, collectionID, []IngestDocument{doc}, false)
+	if err != nil {
+		return 0, err
+	}
+	return ids[0], nil
+}
+
+// IngestDocuments atomically indexes a batch into an in-process collection.
+func (l *LocalDocumentIngester) IngestDocuments(ctx context.Context, callerTenant, collectionID string, docs []IngestDocument, sync bool) ([]uint32, error) {
+	if len(docs) == 0 {
+		return nil, fmt.Errorf("%w: documents is required", collection.ErrInvalidConfig)
+	}
 	if collectionID == "" {
 		collectionID = collection.DefaultCollectionID
 	}
 	if collectionID != collection.DefaultCollectionID {
 		if _, err := l.Manager.Get(ctx, callerTenant, collectionID); err != nil {
-			return 0, err
+			return nil, err
 		}
 	}
 	eng, err := l.Manager.GetEngine(collectionID)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
 
-	vec := doc.Vector
-	if len(vec) == 0 {
+	vecs := make([][]float32, len(docs))
+	var needEmbedIdx []int
+	var needEmbedTexts []string
+	for i, d := range docs {
+		if len(d.Vector) > 0 {
+			vecs[i] = d.Vector
+			continue
+		}
+		if strings.TrimSpace(d.Text) == "" {
+			return nil, fmt.Errorf("%w: vector or text is required", collection.ErrInvalidConfig)
+		}
+		needEmbedIdx = append(needEmbedIdx, i)
+		needEmbedTexts = append(needEmbedTexts, d.Text)
+	}
+	if len(needEmbedIdx) > 0 {
 		emb, err := l.Manager.GetEmbedder(collectionID)
 		if err != nil {
-			return 0, err
+			return nil, err
 		}
 		if embedder.IsExternal(emb) {
-			return 0, embedder.ErrExternalEmbedder
+			return nil, embedder.ErrExternalEmbedder
 		}
-		if strings.TrimSpace(doc.Text) == "" {
-			return 0, fmt.Errorf("%w: vector or text is required", collection.ErrInvalidConfig)
-		}
-		vec, err = emb.Embed(ctx, doc.Text)
+		embedded, err := emb.EmbedBatch(ctx, needEmbedTexts)
 		if err != nil {
-			return 0, fmt.Errorf("embed document: %w", err)
+			return nil, fmt.Errorf("embed documents: %w", err)
+		}
+		if len(embedded) != len(needEmbedIdx) {
+			return nil, fmt.Errorf("embedder returned %d vectors for %d documents", len(embedded), len(needEmbedIdx))
+		}
+		for k, idx := range needEmbedIdx {
+			vecs[idx] = embedded[k]
 		}
 	}
 
-	var docID uint32
-	if doc.ID == nil {
-		docID, err = eng.NextID()
-		if err != nil {
-			return 0, err
-		}
-	} else {
-		docID = *doc.ID
-		if callerTenant != "" {
-			existing, err := eng.GetDocumentsByIDs(ctx, []uint32{docID})
-			if err != nil {
-				return 0, err
-			}
-			if d, ok := existing[docID]; ok && d.Metadata[auth.TenantField] != callerTenant {
-				return 0, fmt.Errorf("%w: document id belongs to another tenant", ErrPermissionDenied)
-			}
-		}
-	}
-
-	meta := make(map[string]string, len(doc.Metadata)+1)
-	for k, v := range doc.Metadata {
-		meta[k] = v
-	}
 	if callerTenant != "" {
-		meta[auth.TenantField] = callerTenant
+		var explicitIDs []uint32
+		for _, d := range docs {
+			if d.ID != nil {
+				explicitIDs = append(explicitIDs, *d.ID)
+			}
+		}
+		if len(explicitIDs) > 0 {
+			existing, err := eng.GetDocumentsByIDs(ctx, explicitIDs)
+			if err != nil {
+				return nil, err
+			}
+			for _, id := range explicitIDs {
+				if existingDoc, ok := existing[id]; ok && existingDoc.Metadata[auth.TenantField] != callerTenant {
+					return nil, fmt.Errorf("%w: document id belongs to another tenant", ErrPermissionDenied)
+				}
+			}
+		}
 	}
-	if err := eng.Ingest(ctx, index.Document{
-		ID:       docID,
-		Text:     doc.Text,
-		Vector:   vec,
-		Metadata: meta,
-	}); err != nil {
-		return 0, err
+
+	idxDocs := make([]index.Document, len(docs))
+	docIDs := make([]uint32, len(docs))
+	for i, d := range docs {
+		var docID uint32
+		if d.ID == nil {
+			docID, err = eng.NextID()
+			if err != nil {
+				return nil, err
+			}
+		} else {
+			docID = *d.ID
+		}
+		meta := make(map[string]string, len(d.Metadata)+1)
+		for k, v := range d.Metadata {
+			meta[k] = v
+		}
+		if callerTenant != "" {
+			meta[auth.TenantField] = callerTenant
+		}
+		idxDocs[i] = index.Document{
+			ID:       docID,
+			Text:     d.Text,
+			Vector:   vecs[i],
+			Metadata: meta,
+		}
+		docIDs[i] = docID
 	}
-	return docID, nil
+
+	if sync {
+		err = eng.IngestBatchSync(ctx, nil, idxDocs)
+	} else {
+		err = eng.IngestBatch(ctx, nil, idxDocs)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return docIDs, nil
 }
 
-// RemoteDocumentIngester forwards HTTP document writes to IndexService.Ingest.
+// RemoteDocumentIngester forwards HTTP document writes to IndexService.
 type RemoteDocumentIngester struct {
 	Client ingestionv1.IndexServiceClient
 }
 
 // IngestDocument implements DocumentIngester.
 func (r *RemoteDocumentIngester) IngestDocument(ctx context.Context, callerTenant, collectionID string, doc IngestDocument) (uint32, error) {
-	req := &ingestionv1.IngestRequest{
-		Text:         doc.Text,
-		Vector:       doc.Vector,
-		Metadata:     doc.Metadata,
+	ids, err := r.IngestDocuments(ctx, callerTenant, collectionID, []IngestDocument{doc}, false)
+	if err != nil {
+		return 0, err
+	}
+	return ids[0], nil
+}
+
+// IngestDocuments sends all documents in a single IndexService.IngestBatch RPC.
+func (r *RemoteDocumentIngester) IngestDocuments(ctx context.Context, callerTenant, collectionID string, docs []IngestDocument, sync bool) ([]uint32, error) {
+	items := make([]*ingestionv1.IndexIngestItem, len(docs))
+	for i, d := range docs {
+		it := &ingestionv1.IndexIngestItem{
+			Text:     d.Text,
+			Vector:   d.Vector,
+			Metadata: d.Metadata,
+			AssignId: d.ID == nil,
+		}
+		if d.ID != nil {
+			it.DocId = *d.ID
+		}
+		items[i] = it
+	}
+	resp, err := r.Client.IngestBatch(ctx, &ingestionv1.IndexIngestBatchRequest{
 		CollectionId: collectionID,
 		CallerTenant: callerTenant,
-		AssignId:     doc.ID == nil,
-	}
-	if doc.ID != nil {
-		req.DocId = *doc.ID
-	}
-	resp, err := r.Client.Ingest(ctx, req)
+		Documents:    items,
+		Sync:         sync,
+	})
 	if err != nil {
-		return 0, fromStatus(err)
+		return nil, fromStatus(err)
 	}
-	return resp.DocId, nil
+	return resp.DocIds, nil
 }
 
 // tenantOf returns the authenticated tenant of an HTTP request context.

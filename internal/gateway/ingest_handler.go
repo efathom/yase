@@ -23,6 +23,7 @@ type IngestDocumentsRequest struct {
 	Text      string            `json:"text,omitempty"`
 	Vector    []float32         `json:"vector,omitempty"`
 	Metadata  map[string]string `json:"metadata,omitempty"`
+	Sync      bool              `json:"sync,omitempty"` // fsync vector WAL before returning
 }
 
 // IngestDocumentsResponse is the JSON response for POST /v1/documents and
@@ -97,15 +98,14 @@ func (h *Handler) ingestIntoCollection(w http.ResponseWriter, r *http.Request, c
 		}
 	}
 
+	syncParam := r.URL.Query().Get("sync")
+	syncWAL := req.Sync || syncParam == "true" || syncParam == "1"
+
 	tenant := callerTenant(r)
-	docIDs := make([]uint32, 0, len(docs))
-	for _, d := range docs {
-		id, err := h.Ingester.IngestDocument(r.Context(), tenant, colID, d)
-		if err != nil {
-			h.writeIngestError(w, err)
-			return
-		}
-		docIDs = append(docIDs, id)
+	docIDs, err := h.Ingester.IngestDocuments(r.Context(), tenant, colID, docs, syncWAL)
+	if err != nil {
+		h.writeIngestError(w, err)
+		return
 	}
 
 	if h.Cache != nil && (colID == "" || colID == collection.DefaultCollectionID) {
