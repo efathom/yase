@@ -11,14 +11,24 @@ import (
 	ingestionv1 "github.com/efathom/yase/proto/v1"
 )
 
+// recordProducer abstracts Kafka production so ConnectorBridge is easily tested.
+type recordProducer interface {
+	Produce(ctx context.Context, record *ingestionv1.CrawlRecord) error
+}
+
 // ConnectorBridge converts connector Records to CrawlRecords and produces
 // them to Kafka, bridging the connector system to the existing indexing pipeline.
 type ConnectorBridge struct {
-	Producer *broker.KafkaProducer
+	Producer recordProducer
 }
 
 // NewConnectorBridge creates a bridge that feeds connector output to Kafka.
 func NewConnectorBridge(producer *broker.KafkaProducer) *ConnectorBridge {
+	return &ConnectorBridge{Producer: producer}
+}
+
+// NewConnectorBridgeWithProducer creates a bridge backed by any recordProducer.
+func NewConnectorBridgeWithProducer(producer recordProducer) *ConnectorBridge {
 	return &ConnectorBridge{Producer: producer}
 }
 
@@ -48,34 +58,39 @@ func (b *ConnectorBridge) Sink() connector.RecordSink {
 		}()
 
 		for record := range records {
-			if record.Action == connector.Delete {
-				slog.Warn("connector-bridge: delete not yet supported", "record_id", record.ID)
-				continue
-			}
-
-			// Build CrawlRecord from connector Record
-			metadata := record.Metadata
-			if metadata == nil {
-				metadata = make(map[string]string)
+			// Clone metadata so we never mutate the caller's map.
+			metadata := make(map[string]string, len(record.Metadata)+4)
+			for k, v := range record.Metadata {
+				metadata[k] = v
 			}
 			metadata["_connector_stream"] = record.StreamName
 			metadata["_connector_doc_id"] = record.ID
 			if record.MimeType != "" {
 				metadata["_mime_type"] = record.MimeType
 			}
+			if record.Action == connector.Delete {
+				metadata["_action"] = "delete"
+			}
+
+			ts := record.EmittedAt
+			if ts.IsZero() {
+				ts = time.Now()
+			}
+			urlKey := record.URL
+			if urlKey == "" {
+				urlKey = record.ID
+			}
 
 			crawlRecord := &ingestionv1.CrawlRecord{
-				Url:           record.URL,
+				Url:           urlKey,
 				RawContent:    record.Content,
 				Metadata:      metadata,
-				CrawledAtUnix: record.EmittedAt.Unix(),
-			}
-			if crawlRecord.CrawledAtUnix == 0 {
-				crawlRecord.CrawledAtUnix = time.Now().Unix()
+				CrawledAtUnix: ts.Unix(),
+				CollectionId:  metadata["_collection_id"],
 			}
 
 			if err := b.Producer.Produce(ctx, crawlRecord); err != nil {
-				slog.Error("connector-bridge: kafka produce error", "url", record.URL, "error", err)
+				slog.Error("connector-bridge: kafka produce error", "url", urlKey, "error", err)
 				errMu.Lock()
 				if firstErr == nil {
 					firstErr = err

@@ -176,7 +176,7 @@ func main() {
 	<-sigCh
 
 	slog.Info("Shutting down")
-	shutCtx, shutCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	shutCtx, shutCancel := context.WithTimeout(context.Background(), cfg.Server.ShutdownGrace)
 	defer shutCancel()
 	_ = server.Shutdown(shutCtx)
 	cancel()

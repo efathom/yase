@@ -109,12 +109,6 @@ func (p *PipelineHandler) Handle(ctx context.Context, msg kafka.Message) error {
 		return nil // belongs to another shard
 	}
 
-	markdown := string(record.RawContent)
-	hasExternalVec := len(record.Vector) > 0
-	if markdown == "" && !hasExternalVec {
-		return nil // Nothing to index
-	}
-
 	// 2. Resolve collection: check _collection_id metadata, then CrawlRecord.CollectionId,
 	// falling back to _default.
 	collectionID := record.Metadata["_collection_id"]
@@ -125,13 +119,33 @@ func (p *PipelineHandler) Handle(ctx context.Context, msg kafka.Message) error {
 		collectionID = collection.DefaultCollectionID
 	}
 
-	emb, err := p.resolveEmbedder(collectionID)
-	if err != nil {
-		return Permanent(fmt.Errorf("resolve embedder for collection %q: %w", collectionID, err))
-	}
 	eng, err := p.resolveEngine(collectionID)
 	if err != nil {
 		return Permanent(fmt.Errorf("resolve engine for collection %q: %w", collectionID, err))
+	}
+
+	// Handle connector delete tombstones before requiring content or vectors.
+	if record.Metadata["_action"] == "delete" {
+		delFilter := map[string]string{"url": record.Url}
+		if t := record.Metadata[auth.TenantField]; t != "" {
+			delFilter[auth.TenantField] = t
+		}
+		if _, err := eng.DeleteByFilter(ctx, delFilter); err != nil {
+			return fmt.Errorf("delete record %s: %w", record.Url, err)
+		}
+		slog.Debug("pipeline: deleted record", "url", record.Url, "collection", collectionID)
+		return nil
+	}
+
+	markdown := string(record.RawContent)
+	hasExternalVec := len(record.Vector) > 0
+	if markdown == "" && !hasExternalVec {
+		return nil // Nothing to index
+	}
+
+	emb, err := p.resolveEmbedder(collectionID)
+	if err != nil {
+		return Permanent(fmt.Errorf("resolve embedder for collection %q: %w", collectionID, err))
 	}
 
 	var chunks []string

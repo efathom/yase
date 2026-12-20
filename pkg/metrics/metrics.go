@@ -139,7 +139,7 @@ var (
 			Name:      "urls_fetched_total",
 			Help:      "Total URLs fetched by the crawler fleet.",
 		},
-		[]string{"method", "status_code", "domain"},
+		[]string{"method", "status_code"},
 	)
 
 	CrawlerActiveGoroutines = promauto.NewGauge(
@@ -151,7 +151,7 @@ var (
 		},
 	)
 
-	CrawlerFetchDuration = promauto.NewHistogramVec(
+	CrawlerFetchDuration = promauto.NewHistogram(
 		prometheus.HistogramOpts{
 			Namespace: "yase",
 			Subsystem: "crawler",
@@ -159,7 +159,6 @@ var (
 			Help:      "HTTP fetch duration per request.",
 			Buckets:   []float64{0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 15.0, 30.0},
 		},
-		[]string{"domain"},
 	)
 
 	CrawlerRateLimitErrors = promauto.NewCounter(

@@ -24,12 +24,13 @@ func init() {
 
 // Config holds Twitter/X-specific configuration.
 type Config struct {
-	UserIDs       []string `json:"user_ids"`       // user IDs for timeline sync
-	Usernames     []string `json:"usernames"`      // resolve to user IDs at runtime
-	SearchQueries []string `json:"search_queries"` // search queries (e.g., "#golang", "from:user")
-	ListIDs       []string `json:"list_ids"`       // list IDs to sync
-	MaxResults    int      `json:"max_results"`    // per request (10-100, default 100)
-	IncludeRTs    bool     `json:"include_rts"`    // include retweets
+	BaseURL       string   `json:"base_url,omitempty"` // optional API base URL override (default https://api.twitter.com/2)
+	UserIDs       []string `json:"user_ids"`           // user IDs for timeline sync
+	Usernames     []string `json:"usernames"`          // resolve to user IDs at runtime
+	SearchQueries []string `json:"search_queries"`     // search queries (e.g., "#golang", "from:user")
+	ListIDs       []string `json:"list_ids"`           // list IDs to sync
+	MaxResults    int      `json:"max_results"`        // per request (10-100, default 100)
+	IncludeRTs    bool     `json:"include_rts"`        // include retweets
 }
 
 // Connector implements the YASE Connector interface for Twitter/X.
@@ -60,8 +61,12 @@ func NewConnector(cfg connector.ConnectorConfig) (connector.Connector, error) {
 		return nil, fmt.Errorf("twitter auth: %w", err)
 	}
 
-	// X API v2 base URL
-	httpBase := connector.NewHTTPConnectorBase("https://api.twitter.com/2", auth, 1) // 1 req/s (X API is strict)
+	// X API v2 base URL (overridable for tests or proxies)
+	baseURL := strings.TrimRight(config.BaseURL, "/")
+	if baseURL == "" {
+		baseURL = "https://api.twitter.com/2"
+	}
+	httpBase := connector.NewHTTPConnectorBase(baseURL, auth, 1) // 1 req/s (X API is strict)
 
 	return &Connector{
 		id:     cfg.Type,

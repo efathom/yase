@@ -88,10 +88,11 @@ func TestTwitterConnectorE2E(t *testing.T) {
 	}))
 	defer server.Close()
 
-	// Create connector pointing to fake API
+	// Create connector pointing to the local httptest fake X API v2 server
 	conn, err := connector.DefaultRegistry.Create(connector.ConnectorConfig{
 		Type: "twitter",
 		Config: map[string]interface{}{
+			"base_url":       server.URL + "/2",
 			"usernames":      []interface{}{"godev"},
 			"search_queries": []interface{}{"#hnsw"},
 			"max_results":    100,
@@ -106,29 +107,12 @@ func TestTwitterConnectorE2E(t *testing.T) {
 	}
 	defer conn.Close()
 
-	// Override base URL to point to fake server
-	// We need to reach into the connector to swap the HTTP base URL
-	// Since we can't directly, let's create a new connector with the test server URL
-	conn2, err := connector.DefaultRegistry.Create(connector.ConnectorConfig{
-		Type: "twitter",
-		Config: map[string]interface{}{
-			"user_ids":       []interface{}{"456"},
-			"search_queries": []interface{}{"#hnsw"},
-			"max_results":    100,
-		},
-		Auth: &connector.AuthConfig{
-			Method: connector.AuthBearer,
-			APIKey: "test-bearer-token",
-		},
-	})
-	if err != nil {
-		t.Fatalf("Create: %v", err)
-	}
-	_ = conn2 // We'll use the httptest server approach below
-
-	// For proper testing, use an httptest-based approach by testing
-	// the connector framework's ability to register and discover Twitter
 	ctx := context.Background()
+
+	// Test Validate against fake server
+	if err := conn.Validate(ctx); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
 
 	// Test discovery
 	catalog, err := conn.Discover(ctx)
@@ -138,7 +122,6 @@ func TestTwitterConnectorE2E(t *testing.T) {
 	if len(catalog.Streams) != 2 {
 		t.Fatalf("expected 2 streams (timelines + search), got %d", len(catalog.Streams))
 	}
-	t.Logf("Discovered streams: %v", catalog.Streams)
 
 	// Verify stream names
 	streamNames := make(map[string]bool)
@@ -150,6 +133,24 @@ func TestTwitterConnectorE2E(t *testing.T) {
 	}
 	if !streamNames["search"] {
 		t.Error("expected 'search' stream")
+	}
+
+	// Read both streams from fake server
+	state := connector.NewSyncState()
+	records, errs := conn.Read(ctx, []connector.ConfiguredStream{
+		{Name: "timelines", SyncMode: connector.FullRefresh},
+		{Name: "search", SyncMode: connector.FullRefresh},
+	}, state)
+
+	var collected []connector.Record
+	for r := range records {
+		collected = append(collected, r)
+	}
+	for err := range errs {
+		t.Errorf("Read error: %v", err)
+	}
+	if len(collected) != 3 {
+		t.Fatalf("expected 3 tweets (2 timeline + 1 search), got %d", len(collected))
 	}
 }
 

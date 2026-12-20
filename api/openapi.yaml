@@ -60,7 +60,13 @@ paths:
   /v1/documents:
     post:
       summary: Index documents into the _default collection
-      description: Accepts a single document or a batch (`documents`, max 1000). Requires the `ingest` scope when auth is enabled. Supply `vector` directly for external embeddings, or omit it on managed collections to embed `text` server-side.
+      description: Accepts a single document or a batch (`documents`, max 1000). Requires the `ingest` scope when auth is enabled. Supply `vector` directly for external embeddings, or omit it on managed collections to embed `text` server-side. Pass `?sync=true` or `"sync": true` to fsync the vector WAL before returning.
+      parameters:
+        - name: sync
+          in: query
+          schema:
+            type: boolean
+          description: Fsync the vector WAL before returning
       requestBody:
         required: true
         content:
@@ -213,7 +219,13 @@ paths:
           type: string
     post:
       summary: Index documents into a specific collection
-      description: Accepts a single document or a batch (`documents`, max 1000). Requires the `ingest` scope when auth is enabled.
+      description: Accepts a single document or a batch (`documents`, max 1000). Requires the `ingest` scope when auth is enabled. Pass `?sync=true` or `"sync": true` to fsync the vector WAL before returning.
+      parameters:
+        - name: sync
+          in: query
+          schema:
+            type: boolean
+          description: Fsync the vector WAL before returning
       requestBody:
         required: true
         content:
@@ -607,6 +619,9 @@ components:
           type: object
           additionalProperties:
             type: string
+        sync:
+          type: boolean
+          description: Fsync the vector WAL before returning
 
     IngestDocumentsResponse:
       type: object

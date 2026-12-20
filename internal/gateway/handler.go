@@ -19,6 +19,7 @@ import (
 	"github.com/efathom/yase/pkg/embedder"
 	"github.com/efathom/yase/pkg/index"
 	"github.com/efathom/yase/pkg/metrics"
+	"github.com/efathom/yase/pkg/tracing"
 	"github.com/efathom/yase/pkg/vector"
 )
 
@@ -286,6 +287,9 @@ func applyPagination(results []SearchResult, offset, pageSize int) []SearchResul
 }
 
 func (h *Handler) handleSearch(w http.ResponseWriter, r *http.Request) {
+	ctx, span := tracing.StartSpan(r.Context(), "gateway.search")
+	defer span.End()
+	r = r.WithContext(ctx)
 	start := time.Now()
 
 	var req SearchRequest
@@ -382,6 +386,9 @@ func (h *Handler) handleSearch(w http.ResponseWriter, r *http.Request) {
 
 // handleCollectionSearch handles POST /v1/collections/{id}/search — single collection.
 func (h *Handler) handleCollectionSearch(w http.ResponseWriter, r *http.Request) {
+	ctx, span := tracing.StartSpan(r.Context(), "gateway.collection_search")
+	defer span.End()
+	r = r.WithContext(ctx)
 	if h.Collections == nil {
 		writeJSON(w, http.StatusServiceUnavailable, SearchResponse{Status: "error: collections not initialized"})
 		return
@@ -418,6 +425,9 @@ func (h *Handler) handleCollectionSearch(w http.ResponseWriter, r *http.Request)
 
 // handleCrossCollectionSearch handles POST /v1/collections/search — multi-collection.
 func (h *Handler) handleCrossCollectionSearch(w http.ResponseWriter, r *http.Request) {
+	ctx, span := tracing.StartSpan(r.Context(), "gateway.cross_collection_search")
+	defer span.End()
+	r = r.WithContext(ctx)
 	if h.Collections == nil {
 		writeJSON(w, http.StatusServiceUnavailable, SearchResponse{Status: "error: collections not initialized"})
 		return

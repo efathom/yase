@@ -10,6 +10,7 @@ import (
 	"github.com/efathom/yase/pkg/collection"
 	"github.com/efathom/yase/pkg/embedder"
 	"github.com/efathom/yase/pkg/index"
+	"github.com/efathom/yase/pkg/tracing"
 	"github.com/efathom/yase/pkg/vector"
 )
 
@@ -48,6 +49,9 @@ func (h *Handler) handleCollectionIngest(w http.ResponseWriter, r *http.Request)
 }
 
 func (h *Handler) ingestIntoCollection(w http.ResponseWriter, r *http.Request, colID string) {
+	ctx, span := tracing.StartSpan(r.Context(), "gateway.ingest")
+	defer span.End()
+	r = r.WithContext(ctx)
 	if h.Ingester == nil {
 		writeJSON(w, http.StatusNotImplemented, map[string]string{
 			"error": "document ingest not enabled on this gateway",

@@ -9,6 +9,10 @@ embedder:
   provider: tei   # "tei" | "ollama" | "openai" | "external" | "mock"
   model: Alibaba-NLP/gte-modernbert-base
   dimension: 768
+  # Optional OpenAI / Azure OpenAI overrides:
+  # send_dimensions: true       # send "dimensions" in request body (OpenAI v3 Matryoshka)
+  # endpoint_path: /openai/deployments/emb/embeddings?api-version=2024-02-01
+  # auth_header: api-key        # header name when not using "Authorization: Bearer ..."
 ```
 
 Set `embedder.provider: external` to run without a server-side embedding service (callers supply `vector` on ingest and `query_vector` / `query_vectors` on search, and `/ready` skips the embedder probe). This can also be configured per collection via `config.embedder.provider: "external"` while other collections continue using `tei`, `ollama`, or `openai`.
@@ -76,7 +80,7 @@ Config is validated at startup (`config.Validate()`); invalid values (bad ports,
 | API Authentication (API key; JWT HS256, RS256/ES256 via public key or JWKS) | Supported |
 | TLS/HTTPS | Supported (HTTP, gRPC, cluster API; mutual TLS for Raft) |
 | Tenant Isolation | Supported (server-injected `_tenant` filter) |
-| Document-Level ACLs | Planned (via `_acl` metadata) |
+| Document-Level ACLs | Supported (server-enforced `_acl` metadata principals: `*`, `user:<id>`, `role:<role>`, `group:<group>`) |
 | Rate Limiting | Per-tenant; in-memory or Redis-backed (shared across replicas) |
 | SSRF guard | Per-collection embedder URLs must be in `collections.allowed_embedder_hosts` |
 | Credential redaction | Collection API responses mask embedder API keys |

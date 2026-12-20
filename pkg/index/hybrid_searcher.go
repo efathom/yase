@@ -8,6 +8,7 @@ import (
 
 	"github.com/efathom/yase/pkg/metrics"
 	"github.com/efathom/yase/pkg/reranker"
+	"github.com/efathom/yase/pkg/tracing"
 	"github.com/efathom/yase/pkg/vector"
 )
 
@@ -72,6 +73,9 @@ func (he *HybridEngine) HybridSearch(
 	metadataFilters map[string]string,
 	topK int,
 ) ([]ScoredResult, error) {
+	ctx, rootSpan := tracing.StartSpan(ctx, "index.hybrid_search")
+	defer rootSpan.End()
+
 	if err := he.acquire(); err != nil {
 		return nil, err
 	}
@@ -90,6 +94,7 @@ func (he *HybridEngine) HybridSearch(
 
 	metrics.HNSWNodeCount.Set(float64(he.Graph.Len()))
 	metrics.ArenaUsedBytes.Set(float64(he.Arena.UsedBytes()))
+	metrics.ArenaCapacityBytes.Set(float64(he.arenaCap))
 	stageStart := time.Now()
 	observeStage := func(stage string) {
 		metrics.SearchStageLatency.WithLabelValues(stage).Observe(time.Since(stageStart).Seconds())
@@ -123,6 +128,8 @@ func (he *HybridEngine) HybridSearch(
 	observeStage("bm25_prefilter")
 
 	// ── Stage 2: candidate generation ──
+	_, annSpan := tracing.StartSpan(ctx, "index.hnsw_ann")
+	annStart := time.Now()
 	cand := make(map[uint32]struct{}, len(bm25Scores)+256)
 	if useFlat {
 		for _, id := range flatIDs {
@@ -130,6 +137,7 @@ func (he *HybridEngine) HybridSearch(
 		}
 	} else {
 		he.annCandidates(q, topK, filtered, cand)
+		metrics.HNSWSearchLatency.Observe(time.Since(annStart).Seconds())
 		if filtered {
 			// Broad filter: keep only ANN candidates that satisfy it. BM25
 			// hits were produced under the filter and need no check.
@@ -141,6 +149,7 @@ func (he *HybridEngine) HybridSearch(
 			}
 			ok, err := he.BlugeStore.MatchIDs(ctx, ids, metadataFilters)
 			if err != nil {
+				annSpan.End()
 				return nil, err
 			}
 			for _, id := range ids {
@@ -150,6 +159,7 @@ func (he *HybridEngine) HybridSearch(
 			}
 		}
 	}
+	annSpan.End()
 	for id := range bm25Scores {
 		cand[id] = struct{}{}
 	}
@@ -187,7 +197,9 @@ func (he *HybridEngine) HybridSearch(
 
 	// ── Stage 5: optional cross-encoder reranking ──
 	if rr != nil && textQuery != "" && len(fused) > 0 {
-		fused = he.rerankWith(ctx, rr, textQuery, fused)
+		rctx, rerankSpan := tracing.StartSpan(ctx, "index.rerank")
+		fused = he.rerankWith(rctx, rr, textQuery, fused)
+		rerankSpan.End()
 	}
 	if len(fused) > topK {
 		fused = fused[:topK]

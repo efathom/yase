@@ -7,10 +7,12 @@ import (
 	"math"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/efathom/yase/pkg/config"
 	"github.com/efathom/yase/pkg/hnsw"
 	"github.com/efathom/yase/pkg/memory"
+	"github.com/efathom/yase/pkg/metrics"
 	"github.com/efathom/yase/pkg/reranker"
 	"github.com/efathom/yase/pkg/vector"
 )
@@ -298,6 +300,12 @@ func (he *HybridEngine) SyncWAL() error {
 func (he *HybridEngine) WALReplayed() int { return he.walReplayed }
 
 func (he *HybridEngine) ingestBatch(ctx context.Context, replace map[string]string, docs []Document, syncWAL bool) error {
+	start := time.Now()
+	defer func() {
+		if len(docs) > 0 {
+			metrics.IngestLatency.Observe(time.Since(start).Seconds())
+		}
+	}()
 	he.writeMu.Lock()
 	defer he.writeMu.Unlock()
 	if err := he.acquire(); err != nil {

@@ -175,13 +175,16 @@ type MetricsConfig struct {
 }
 
 type EmbedderConfig struct {
-	Provider  string        `mapstructure:"provider"`
-	Model     string        `mapstructure:"model"`
-	APIKey    string        `mapstructure:"api_key"`
-	BaseURL   string        `mapstructure:"base_url"`
-	Dimension int           `mapstructure:"dimension"`
-	Timeout   time.Duration `mapstructure:"timeout"`
-	CacheSize int           `mapstructure:"cache_size"`
+	Provider       string        `mapstructure:"provider"`
+	Model          string        `mapstructure:"model"`
+	APIKey         string        `mapstructure:"api_key"`
+	BaseURL        string        `mapstructure:"base_url"`
+	EndpointPath   string        `mapstructure:"endpoint_path"` // optional path override (default "/v1/embeddings")
+	AuthHeader     string        `mapstructure:"auth_header"`   // optional auth header name (e.g. "api-key" for Azure OpenAI)
+	Dimension      int           `mapstructure:"dimension"`
+	SendDimensions bool          `mapstructure:"send_dimensions"` // include "dimensions" in request body (OpenAI v3 Matryoshka)
+	Timeout        time.Duration `mapstructure:"timeout"`
+	CacheSize      int           `mapstructure:"cache_size"`
 }
 
 type RerankerConfig struct {
@@ -210,6 +213,7 @@ type APIKeyConfig struct {
 	Key      string   `mapstructure:"key"`
 	TenantID string   `mapstructure:"tenant_id"`
 	UserID   string   `mapstructure:"user_id"`
+	Groups   []string `mapstructure:"groups"`
 	Roles    []string `mapstructure:"roles"`
 }
 
@@ -219,6 +223,7 @@ type JWTAuthConfig struct {
 	Audience    string `mapstructure:"audience"`
 	TenantClaim string `mapstructure:"tenant_claim"`
 	RolesClaim  string `mapstructure:"roles_claim"`
+	GroupsClaim string `mapstructure:"groups_claim"`
 
 	// DefaultRoles are granted to a token carrying no roles claim. Empty by
 	// default so such a token receives no authority.

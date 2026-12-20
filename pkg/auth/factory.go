@@ -25,6 +25,7 @@ func NewFromConfig(cfg config.AuthConfig) (Authenticator, error) {
 				Key:      k.Key,
 				TenantID: k.TenantID,
 				UserID:   k.UserID,
+				Groups:   k.Groups,
 				Roles:    k.Roles,
 			})
 		}
@@ -61,6 +62,7 @@ func NewFromConfig(cfg config.AuthConfig) (Authenticator, error) {
 			Audience:      cfg.JWT.Audience,
 			TenantClaim:   cfg.JWT.TenantClaim,
 			RolesClaim:    cfg.JWT.RolesClaim,
+			GroupsClaim:   cfg.JWT.GroupsClaim,
 			DefaultRoles:  cfg.JWT.DefaultRoles,
 			RequireTenant: cfg.JWT.RequireTenant,
 		}), nil

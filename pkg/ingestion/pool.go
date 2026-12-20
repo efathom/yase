@@ -39,16 +39,19 @@ func GetBuffer(size int) *[]byte {
 }
 
 // PutBuffer returns a buffer to the appropriate power-of-two pool.
+// Buffers whose capacity is not an exact power of two are discarded rather
+// than placed in a larger bucket (which would return undersized buffers).
 func PutBuffer(b *[]byte) {
 	if b == nil || cap(*b) == 0 {
 		return
 	}
 	c := cap(*b)
-	idx := bits.Len(uint(c - 1))
-	if c == 1 {
-		idx = 0
+	if c&(c-1) != 0 {
+		return // non-power-of-two capacity
 	}
+	idx := bits.TrailingZeros(uint(c))
 	if idx < 32 {
+		*b = (*b)[:c]
 		bufferPools[idx].Put(b)
 	}
 }

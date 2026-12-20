@@ -189,17 +189,17 @@ func (w *WorkerNode) processJob(ctx context.Context, targetURL string) {
 
 	start := time.Now()
 	resp, err := w.HTTPClient.Do(req)
-	metrics.CrawlerFetchDuration.WithLabelValues(domain).Observe(time.Since(start).Seconds())
+	metrics.CrawlerFetchDuration.Observe(time.Since(start).Seconds())
 
 	if err != nil {
-		metrics.CrawlerURLsFetched.WithLabelValues("GET", "error", domain).Inc()
+		metrics.CrawlerURLsFetched.WithLabelValues("GET", "error").Inc()
 		w.sendResult(ctx, CrawlResult{Error: fmt.Errorf("fetching %s: %w", domain, err)})
 		return
 	}
 	defer resp.Body.Close()
 
 	statusStr := fmt.Sprintf("%d", resp.StatusCode)
-	metrics.CrawlerURLsFetched.WithLabelValues("GET", statusStr, domain).Inc()
+	metrics.CrawlerURLsFetched.WithLabelValues("GET", statusStr).Inc()
 
 	if resp.StatusCode != http.StatusOK {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
