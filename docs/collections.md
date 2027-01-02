@@ -76,6 +76,24 @@ curl -s -X POST http://localhost:8000/v1/collections/engineering-docs/search \
   -d '{"query": "deployment guide", "top_k": 5}' | jq
 ```
 
+Results carry IDs and scores. Add `"include_documents": true` to also get each result's stored `text` and `metadata` (works on all three search tiers).
+
+## Delete Documents from a Collection
+
+```bash
+# By ID (max 1000 per request)
+curl -s -X DELETE http://localhost:8000/v1/collections/engineering-docs/documents \
+  -H "Content-Type: application/json" \
+  -d '{"doc_ids": [42, 43]}' | jq
+
+# By metadata filter
+curl -s -X DELETE http://localhost:8000/v1/collections/engineering-docs/documents/query \
+  -H "Content-Type: application/json" \
+  -d '{"filters": {"team": "sre"}}' | jq
+```
+
+Requires the `delete` scope when auth is enabled.
+
 ## Cross-Collection Search
 
 Fan-out across multiple (or all) collections, merged via RRF:

@@ -27,10 +27,11 @@ import (
 // splitDeployment wires a gateway mux to an indexer over an in-memory gRPC
 // connection, mirroring cmd/gateway + cmd/indexer.
 type splitDeployment struct {
-	mux    *http.ServeMux
-	mgr    *collection.Manager
-	remote *RemoteSearcher
-	emb    embedder.Embedder
+	mux     *http.ServeMux
+	handler *Handler
+	mgr     *collection.Manager
+	remote  *RemoteSearcher
+	emb     embedder.Embedder
 }
 
 func newSplitDeployment(t *testing.T) *splitDeployment {
@@ -64,7 +65,7 @@ func newSplitDeployment(t *testing.T) *splitDeployment {
 	mux := http.NewServeMux()
 	h.RegisterRoutes(mux)
 	NewCollectionHandler(&RemoteCollections{Client: ingestionv1.NewCollectionServiceClient(cc)}).RegisterRoutes(mux)
-	return &splitDeployment{mux: mux, mgr: mgr, remote: remote, emb: emb}
+	return &splitDeployment{mux: mux, handler: h, mgr: mgr, remote: remote, emb: emb}
 }
 
 func (d *splitDeployment) do(t *testing.T, method, path string, body any) (int, map[string]any) {

@@ -39,6 +39,8 @@ type SearchRequest struct {
 	TopK        int               `json:"top_k,omitempty"`
 	PageSize    int               `json:"page_size,omitempty"`
 	Offset      int               `json:"offset,omitempty"`
+	// IncludeDocuments adds each result's stored text and metadata.
+	IncludeDocuments bool `json:"include_documents,omitempty"`
 }
 
 // CrossCollectionSearchRequest searches across multiple collections.
@@ -51,6 +53,8 @@ type CrossCollectionSearchRequest struct {
 	TopK         int                  `json:"top_k,omitempty"`
 	PageSize     int                  `json:"page_size,omitempty"`
 	Offset       int                  `json:"offset,omitempty"`
+	// IncludeDocuments adds each result's stored text and metadata.
+	IncludeDocuments bool `json:"include_documents,omitempty"`
 }
 
 // Document is a document submitted for indexing over HTTP.
@@ -189,23 +193,33 @@ func (c *Client) RAG(ctx context.Context, req RAGRequest) (*RAGResponse, error) 
 	return &resp, nil
 }
 
-// Delete removes documents by ID.
+// Delete removes documents from the _default collection by ID.
 func (c *Client) Delete(ctx context.Context, docIDs []uint32) (int, error) {
-	var resp struct {
-		DeletedCount int `json:"deleted_count"`
-	}
-	if err := c.doJSON(ctx, "DELETE", "/v1/documents", map[string]interface{}{"doc_ids": docIDs}, &resp); err != nil {
-		return 0, err
-	}
-	return resp.DeletedCount, nil
+	return c.deleteDocuments(ctx, "/v1/documents", map[string]any{"doc_ids": docIDs})
 }
 
-// DeleteByFilter removes documents matching metadata filters.
+// DeleteByFilter removes documents matching metadata filters from the
+// _default collection.
 func (c *Client) DeleteByFilter(ctx context.Context, filters map[string]string) (int, error) {
+	return c.deleteDocuments(ctx, "/v1/documents/query", map[string]any{"filters": filters})
+}
+
+// DeleteCollectionDocuments removes documents from a specific collection by ID.
+func (c *Client) DeleteCollectionDocuments(ctx context.Context, collectionID string, docIDs []uint32) (int, error) {
+	return c.deleteDocuments(ctx, "/v1/collections/"+collectionID+"/documents", map[string]any{"doc_ids": docIDs})
+}
+
+// DeleteCollectionDocumentsByFilter removes documents matching metadata
+// filters from a specific collection.
+func (c *Client) DeleteCollectionDocumentsByFilter(ctx context.Context, collectionID string, filters map[string]string) (int, error) {
+	return c.deleteDocuments(ctx, "/v1/collections/"+collectionID+"/documents/query", map[string]any{"filters": filters})
+}
+
+func (c *Client) deleteDocuments(ctx context.Context, path string, body map[string]any) (int, error) {
 	var resp struct {
 		DeletedCount int `json:"deleted_count"`
 	}
-	if err := c.doJSON(ctx, "DELETE", "/v1/documents/query", map[string]interface{}{"filters": filters}, &resp); err != nil {
+	if err := c.doJSON(ctx, "DELETE", path, body, &resp); err != nil {
 		return 0, err
 	}
 	return resp.DeletedCount, nil
