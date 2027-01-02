@@ -33,6 +33,8 @@ type SearchRequest struct {
 	TopK        int               `json:"top_k"`
 	PageSize    int               `json:"page_size,omitempty"` // results per page (default = top_k)
 	Offset      int               `json:"offset,omitempty"`    // pagination offset
+	// IncludeDocuments adds each result's stored text and metadata.
+	IncludeDocuments bool `json:"include_documents,omitempty"`
 }
 
 // SearchResult is a single item in the response.
@@ -59,6 +61,8 @@ type CrossCollectionSearchRequest struct {
 	TopK         int                  `json:"top_k"`
 	PageSize     int                  `json:"page_size,omitempty"`
 	Offset       int                  `json:"offset,omitempty"`
+	// IncludeDocuments adds each result's stored text and metadata.
+	IncludeDocuments bool `json:"include_documents,omitempty"`
 }
 
 // SearchResponse is the JSON response for POST /search.
@@ -259,6 +263,8 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.Handle("POST /v1/collections/search", h.requireScope("search", http.HandlerFunc(h.handleCrossCollectionSearch)))
 	mux.Handle("POST /v1/collections/{id}/search", h.requireScope("search", http.HandlerFunc(h.handleCollectionSearch)))
 	mux.Handle("POST /v1/collections/{id}/documents", h.requireScope("ingest", http.HandlerFunc(h.handleCollectionIngest)))
+	mux.Handle("DELETE /v1/collections/{id}/documents", h.requireScope("delete", http.HandlerFunc(h.handleCollectionDelete)))
+	mux.Handle("DELETE /v1/collections/{id}/documents/query", h.requireScope("delete", http.HandlerFunc(h.handleCollectionDeleteByQuery)))
 }
 
 func clampTopK(topK int) int {
@@ -284,6 +290,33 @@ func applyPagination(results []SearchResult, offset, pageSize int) []SearchResul
 		return results[offset:]
 	}
 	return results[offset : offset+pageSize]
+}
+
+// attachDocuments fills in the text and metadata of results in place. IDs are
+// only unique within a collection, so documents are fetched per collection.
+// A document deleted since the search ran keeps its scores and has no text.
+func attachDocuments(results []SearchResult, get func(collectionID string, ids []uint32) (map[uint32]index.SearchHit, error)) error {
+	byCol := make(map[string][]int)
+	for i, r := range results {
+		byCol[r.CollectionID] = append(byCol[r.CollectionID], i)
+	}
+	for colID, idx := range byCol {
+		ids := make([]uint32, len(idx))
+		for k, i := range idx {
+			ids[k] = results[i].ID
+		}
+		docs, err := get(colID, ids)
+		if err != nil {
+			return fmt.Errorf("load documents: %w", err)
+		}
+		for _, i := range idx {
+			if d, ok := docs[results[i].ID]; ok {
+				results[i].Text = d.Content
+				results[i].Metadata = d.Metadata
+			}
+		}
+	}
+	return nil
 }
 
 func (h *Handler) handleSearch(w http.ResponseWriter, r *http.Request) {
@@ -369,6 +402,19 @@ func (h *Handler) handleSearch(w http.ResponseWriter, r *http.Request) {
 		offset = 0
 	}
 	paged := applyPagination(allResults, req.Offset, req.PageSize)
+	if req.IncludeDocuments {
+		rs, ok := h.Searcher.(RAGSearcher)
+		if !ok {
+			writeJSON(w, http.StatusNotImplemented, SearchResponse{Status: "error: include_documents is not supported by this search backend"})
+			return
+		}
+		if err := attachDocuments(paged, func(_ string, ids []uint32) (map[uint32]index.SearchHit, error) {
+			return rs.GetDocumentsByIDs(r.Context(), ids)
+		}); err != nil {
+			h.writeSearchError(w, err)
+			return
+		}
+	}
 
 	metrics.SearchResultsCount.WithLabelValues("hybrid").Observe(float64(len(paged)))
 
@@ -420,7 +466,7 @@ func (h *Handler) handleCollectionSearch(w http.ResponseWriter, r *http.Request)
 	}
 
 	h.auditSearch(r, req.Query, len(results), time.Since(start).Milliseconds())
-	h.writeCollectionSearchResponse(w, results, req, start)
+	h.writeCollectionSearchResponse(w, r, results, req, start)
 }
 
 // handleCrossCollectionSearch handles POST /v1/collections/search — multi-collection.
@@ -460,8 +506,10 @@ func (h *Handler) handleCrossCollectionSearch(w http.ResponseWriter, r *http.Req
 		TopK:     req.TopK,
 		PageSize: req.PageSize,
 		Offset:   req.Offset,
+
+		IncludeDocuments: req.IncludeDocuments,
 	}
-	h.writeCollectionSearchResponse(w, results, searchReq, start)
+	h.writeCollectionSearchResponse(w, r, results, searchReq, start)
 }
 
 // writeSearchError maps backend errors to HTTP statuses without leaking detail.
@@ -512,7 +560,7 @@ func validateSearchInput(q string, queryVec []float32, queryVectors map[string][
 	return ""
 }
 
-func (h *Handler) writeCollectionSearchResponse(w http.ResponseWriter, results []collection.SearchResult, req SearchRequest, start time.Time) {
+func (h *Handler) writeCollectionSearchResponse(w http.ResponseWriter, r *http.Request, results []collection.SearchResult, req SearchRequest, start time.Time) {
 	elapsed := time.Since(start)
 	metrics.SearchLatency.WithLabelValues("hybrid").Observe(elapsed.Seconds())
 
@@ -533,6 +581,19 @@ func (h *Handler) writeCollectionSearchResponse(w http.ResponseWriter, results [
 		offset = 0
 	}
 	paged := applyPagination(allResults, req.Offset, req.PageSize)
+	if req.IncludeDocuments {
+		docs, ok := h.Collections.(CollectionDocuments)
+		if !ok {
+			writeJSON(w, http.StatusNotImplemented, SearchResponse{Status: "error: include_documents is not supported by this search backend"})
+			return
+		}
+		if err := attachDocuments(paged, func(colID string, ids []uint32) (map[uint32]index.SearchHit, error) {
+			return docs.GetDocuments(r.Context(), callerTenant(r), colID, ids)
+		}); err != nil {
+			h.writeSearchError(w, err)
+			return
+		}
+	}
 
 	metrics.SearchResultsCount.WithLabelValues("hybrid").Observe(float64(len(paged)))
 

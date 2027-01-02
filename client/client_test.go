@@ -104,3 +104,46 @@ func TestClientOperations(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 2, deleted)
 }
+
+func TestClientCollectionDocuments(t *testing.T) {
+	var gotMethod, gotPath, gotBody string
+	c := New("http://yase.test", "")
+	c.httpClient = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		data, _ := io.ReadAll(r.Body)
+		gotMethod, gotPath, gotBody = r.Method, r.URL.Path, string(data)
+		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header),
+			Body: io.NopCloser(strings.NewReader(`{"status":"success","deleted_count":2}`))}, nil
+	})}
+	ctx := context.Background()
+
+	tests := []struct {
+		name               string
+		do                 func() (int, error)
+		method, path, body string
+		want               int
+	}{
+		{"delete by id", func() (int, error) { return c.DeleteCollectionDocuments(ctx, "p", []uint32{1, 2}) },
+			"DELETE", "/v1/collections/p/documents", `{"doc_ids":[1,2]}`, 2},
+		{"delete by filter", func() (int, error) {
+			return c.DeleteCollectionDocumentsByFilter(ctx, "p", map[string]string{"k": "v"})
+		}, "DELETE", "/v1/collections/p/documents/query", `{"filters":{"k":"v"}}`, 2},
+		{"search with documents", func() (int, error) {
+			_, err := c.CollectionSearch(ctx, "p", SearchRequest{Query: "q", IncludeDocuments: true})
+			return 0, err
+		}, "POST", "/v1/collections/p/search", `{"query":"q","include_documents":true}`, 0},
+		{"cross search with documents", func() (int, error) {
+			_, err := c.CrossCollectionSearch(ctx, CrossCollectionSearchRequest{Query: "q", IncludeDocuments: true})
+			return 0, err
+		}, "POST", "/v1/collections/search", `{"query":"q","include_documents":true}`, 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			n, err := tt.do()
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, n)
+			assert.Equal(t, tt.method, gotMethod)
+			assert.Equal(t, tt.path, gotPath)
+			assert.JSONEq(t, tt.body, gotBody)
+		})
+	}
+}

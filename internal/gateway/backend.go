@@ -66,6 +66,70 @@ func (l *LocalCollectionSearch) SearchCollections(ctx context.Context, callerTen
 		collection.NewQueryEmbedderWithMap(query, queryVec, qvecs), filters, topK)
 }
 
+// CollectionDocuments reads and deletes stored documents in a named
+// collection. Collections the caller's tenant does not own are reported as
+// collection.ErrNotFound. Both CollectionSearchBackend implementations
+// provide it.
+type CollectionDocuments interface {
+	// GetDocuments returns the stored content and metadata of ids, omitting
+	// missing documents and those of other tenants.
+	GetDocuments(ctx context.Context, callerTenant, collectionID string, ids []uint32) (map[uint32]index.SearchHit, error)
+	// DeleteDocuments removes those of ids that also match filters.
+	DeleteDocuments(ctx context.Context, callerTenant, collectionID string, ids []uint32, filters map[string]string) (int, error)
+	// DeleteDocumentsByFilter removes every document matching filters.
+	DeleteDocumentsByFilter(ctx context.Context, callerTenant, collectionID string, filters map[string]string) (int, error)
+}
+
+// engine resolves a collection the caller may use. The shared _default
+// collection is open to every tenant; its documents are scoped by filter.
+func (l *LocalCollectionSearch) engine(ctx context.Context, callerTenant, collectionID string) (*index.HybridEngine, error) {
+	mgr := l.Searcher.Manager
+	if collectionID != collection.DefaultCollectionID {
+		if _, err := mgr.Get(ctx, callerTenant, collectionID); err != nil {
+			return nil, err
+		}
+	}
+	return mgr.GetEngine(collectionID)
+}
+
+// GetDocuments implements CollectionDocuments.
+func (l *LocalCollectionSearch) GetDocuments(ctx context.Context, callerTenant, collectionID string, ids []uint32) (map[uint32]index.SearchHit, error) {
+	eng, err := l.engine(ctx, callerTenant, collectionID)
+	if err != nil {
+		return nil, err
+	}
+	docs, err := eng.GetDocumentsByIDs(ctx, ids)
+	if err != nil {
+		return nil, err
+	}
+	if callerTenant != "" {
+		for id, d := range docs {
+			if d.Metadata[auth.TenantField] != callerTenant {
+				delete(docs, id)
+			}
+		}
+	}
+	return docs, nil
+}
+
+// DeleteDocuments implements CollectionDocuments.
+func (l *LocalCollectionSearch) DeleteDocuments(ctx context.Context, callerTenant, collectionID string, ids []uint32, filters map[string]string) (int, error) {
+	eng, err := l.engine(ctx, callerTenant, collectionID)
+	if err != nil {
+		return 0, err
+	}
+	return eng.Delete(ctx, ids, filters)
+}
+
+// DeleteDocumentsByFilter implements CollectionDocuments.
+func (l *LocalCollectionSearch) DeleteDocumentsByFilter(ctx context.Context, callerTenant, collectionID string, filters map[string]string) (int, error) {
+	eng, err := l.engine(ctx, callerTenant, collectionID)
+	if err != nil {
+		return 0, err
+	}
+	return eng.DeleteByFilter(ctx, filters)
+}
+
 // IngestDocument is a single document submitted to the HTTP ingest endpoint.
 type IngestDocument struct {
 	ID       *uint32           `json:"id,omitempty"`
@@ -406,6 +470,42 @@ func (r *RemoteCollectionSearch) SearchCollections(ctx context.Context, callerTe
 			ID: x.Id, FusedScore: x.FusedScore, BM25Score: x.Bm25Score, SemanticScore: x.SemanticScore}}
 	}
 	return out, nil
+}
+
+// GetDocuments implements CollectionDocuments.
+func (r *RemoteCollectionSearch) GetDocuments(ctx context.Context, callerTenant, collectionID string, ids []uint32) (map[uint32]index.SearchHit, error) {
+	resp, err := r.Client.GetDocuments(ctx, &ingestionv1.GetDocumentsRequest{
+		CollectionId: collectionID, Ids: ids, CallerTenant: callerTenant})
+	if err != nil {
+		return nil, fromStatus(err)
+	}
+	out := make(map[uint32]index.SearchHit, len(resp.Documents))
+	for _, d := range resp.Documents {
+		out[d.Id] = index.SearchHit{Content: d.Content, Metadata: d.Metadata}
+	}
+	return out, nil
+}
+
+// DeleteDocuments implements CollectionDocuments.
+func (r *RemoteCollectionSearch) DeleteDocuments(ctx context.Context, callerTenant, collectionID string, ids []uint32, filters map[string]string) (int, error) {
+	if len(ids) == 0 {
+		return 0, nil // the RPC treats "no IDs" as delete-by-filter
+	}
+	return r.deleteDocuments(ctx, callerTenant, collectionID, ids, filters)
+}
+
+// DeleteDocumentsByFilter implements CollectionDocuments.
+func (r *RemoteCollectionSearch) DeleteDocumentsByFilter(ctx context.Context, callerTenant, collectionID string, filters map[string]string) (int, error) {
+	return r.deleteDocuments(ctx, callerTenant, collectionID, nil, filters)
+}
+
+func (r *RemoteCollectionSearch) deleteDocuments(ctx context.Context, callerTenant, collectionID string, ids []uint32, filters map[string]string) (int, error) {
+	resp, err := r.Client.DeleteDocuments(ctx, &ingestionv1.DeleteDocumentsRequest{
+		CollectionId: collectionID, Ids: ids, Filters: filters, CallerTenant: callerTenant})
+	if err != nil {
+		return 0, fromStatus(err)
+	}
+	return int(resp.Deleted), nil
 }
 
 // RemoteSearcher calls the IndexService gRPC server for the _default

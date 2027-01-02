@@ -60,7 +60,7 @@ paths:
   /v1/documents:
     post:
       summary: Index documents into the _default collection
-      description: Accepts a single document or a batch (`documents`, max 1000). Requires the `ingest` scope when auth is enabled. Supply `vector` directly for external embeddings, or omit it on managed collections to embed `text` server-side. Pass `?sync=true` or `"sync": true` to fsync the vector WAL before returning.
+      description: 'Accepts a single document or a batch (`documents`, max 1000). Requires the `ingest` scope when auth is enabled. Supply `vector` directly for external embeddings, or omit it on managed collections to embed `text` server-side. Pass `?sync=true` or `"sync": true` to fsync the vector WAL before returning.'
       parameters:
         - name: sync
           in: query
@@ -219,7 +219,7 @@ paths:
           type: string
     post:
       summary: Index documents into a specific collection
-      description: Accepts a single document or a batch (`documents`, max 1000). Requires the `ingest` scope when auth is enabled. Pass `?sync=true` or `"sync": true` to fsync the vector WAL before returning.
+      description: 'Accepts a single document or a batch (`documents`, max 1000). Requires the `ingest` scope when auth is enabled. Pass `?sync=true` or `"sync": true` to fsync the vector WAL before returning.'
       parameters:
         - name: sync
           in: query
@@ -243,6 +243,72 @@ paths:
           description: Invalid payload, missing vector on external collection, or dimension mismatch
         '403':
           description: Insufficient scope or document ID owned by another tenant
+        '404':
+          description: Collection not found
+    delete:
+      summary: Delete documents from a collection by ID
+      description: Requires the `delete` scope when auth is enabled. Only the caller's own tenant's documents are removed.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [doc_ids]
+              properties:
+                doc_ids:
+                  type: array
+                  maxItems: 1000
+                  items:
+                    type: integer
+                    format: uint32
+      responses:
+        '200':
+          description: Deletion result
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DeleteResponse'
+        '400':
+          description: Invalid payload
+        '403':
+          description: Insufficient scope
+        '404':
+          description: Collection not found
+
+  /v1/collections/{id}/documents/query:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+    delete:
+      summary: Delete documents from a collection by metadata filter
+      description: Requires the `delete` scope when auth is enabled. Only the caller's own tenant's documents are removed.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [filters]
+              properties:
+                filters:
+                  type: object
+                  additionalProperties:
+                    type: string
+      responses:
+        '200':
+          description: Deletion result
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DeleteResponse'
+        '400':
+          description: Invalid payload
+        '403':
+          description: Insufficient scope
         '404':
           description: Collection not found
 
@@ -403,6 +469,10 @@ components:
           type: integer
           default: 0
           description: Pagination offset
+        include_documents:
+          type: boolean
+          default: false
+          description: Add each result's stored `text` and `metadata`
 
     SearchResponse:
       type: object
@@ -432,6 +502,7 @@ components:
           format: uint32
         text:
           type: string
+          description: Stored text (only with `include_documents`)
         collection_id:
           type: string
           description: Collection the result came from (set in collection search endpoints)
@@ -446,6 +517,7 @@ components:
           format: float
         metadata:
           type: object
+          description: Stored metadata (only with `include_documents`)
           additionalProperties:
             type: string
 
@@ -487,6 +559,10 @@ components:
         offset:
           type: integer
           default: 0
+        include_documents:
+          type: boolean
+          default: false
+          description: Add each result's stored `text` and `metadata`
 
     CreateCollectionRequest:
       type: object
